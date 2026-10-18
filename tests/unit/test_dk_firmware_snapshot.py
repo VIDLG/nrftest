@@ -284,14 +284,21 @@ def test_invalid_borrowed_lease_rejects_before_snapshot_or_hardware(
         lease.release()
 
 
-@pytest.mark.parametrize("failure_stage", [None, "open", "snapshot", "flash"])
+@pytest.mark.parametrize("failure_stage", [None, "open", "snapshot", "flash", "reset"])
+@pytest.mark.parametrize("close_failure", [False, True])
 def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
     snapshot_case: SnapshotCase,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     failure_stage: str | None,
+    close_failure: bool,
 ) -> None:
     case = snapshot_case
     events: list[str] = []
+    primary_error = TargetResetError(f"injected {failure_stage} failure")
+    cleanup_error = TargetResetError("injected close failure")
+    failed = failure_stage is not None or close_failure
+    caught: flash.DkFlashError | None = None
 
     class Programmer:
         def __init__(self, library_path: Path, debugger_serial: int) -> None:
@@ -303,7 +310,7 @@ def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
             case.hex_path.write_bytes(b"concurrent rebuild")
             case.manifest_path.write_text("{}", encoding="utf-8")
             if failure_stage == "open":
-                raise TargetResetError("injected open failure")
+                raise primary_error
             if failure_stage == "snapshot":
                 snapshot.hex_path.chmod(0o600)
                 snapshot.hex_path.write_bytes(b"private bytes changed during programmer open")
@@ -315,38 +322,84 @@ def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
             assert path.read_bytes() == case.hex_bytes
             assert address == NRF52840DK_TARGET.application_start
             if failure_stage == "flash":
-                raise TargetResetError("injected flash failure")
+                raise primary_error
+            events.append("reset")
+            if failure_stage == "reset":
+                raise primary_error
             return len(case.hex_bytes)
 
         def close(self) -> None:
             lease.require("jlink", "123")
             events.append("close")
+            if close_failure:
+                raise cleanup_error
 
     monkeypatch.setattr(flash, "PyLinkFirmwareProgrammer", Programmer)
     with DeviceLease("jlink", "00123", purpose="owner") as lease:
         with flash.snapshot_dk_firmware(case.settings, case.digest) as snapshot:
-            if failure_stage is None:
+            if not failed:
                 flash.flash_dk_firmware(case.settings, case.digest, lease=lease, snapshot=snapshot)
             else:
-                with pytest.raises(flash.DkFlashError, match="firmware flash failed"):
+                with pytest.raises(flash.DkFlashError, match="firmware flash failed") as failure:
                     flash.flash_dk_firmware(
                         case.settings, case.digest, lease=lease, snapshot=snapshot
                     )
+                caught = failure.value
             lease.require("jlink", "123")
             assert snapshot.hex_path.exists()
         assert not snapshot.hex_path.parent.exists()
-    assert events == (
-        ["open", "close"] if failure_stage in {"open", "snapshot"} else ["open", "flash", "close"]
-    )
+    if failure_stage in {"open", "snapshot"}:
+        assert events == ["open", "close"]
+    elif failure_stage == "flash":
+        assert events == ["open", "flash", "close"]
+    else:
+        assert events == ["open", "flash", "reset", "close"]
     report_paths = list(
         (Path(str(case.settings["reports_dir"].value)) / "firmware-flash-dk").glob("*.json")
     )
     assert len(report_paths) == 1
     report = json.loads(report_paths[0].read_bytes())
     assert report["hex"]["sha256"] == case.digest
-    assert report["outcome"] == (
-        "command-succeeded" if failure_stage is None else "environment-failure"
+    assert report["outcome"] == ("environment-failure" if failed else "command-succeeded")
+    assert report["flashed_bytes"] == (len(case.hex_bytes) if failure_stage is None else None)
+    assert report["cleanup_detail"] == (
+        "TargetResetError: injected close failure" if close_failure else None
     )
+    assert ("flash command succeeded" in capsys.readouterr().out) == (not failed)
+    if failed:
+        assert caught is not None
+        assert report["detail"] == str(caught.__cause__)
+        if failure_stage == "snapshot":
+            assert isinstance(caught.__cause__, flash.DkFlashError)
+            assert "HEX changed after validation" in report["detail"]
+        else:
+            assert caught.__cause__ is (
+                primary_error if failure_stage is not None else cleanup_error
+            )
+        expected_phase = {
+            None: "close",
+            "open": "open",
+            "snapshot": "snapshot_verify",
+            "flash": "flash_and_reset",
+            "reset": "flash_and_reset",
+        }[failure_stage]
+        assert report["phase"] == expected_phase
+        proof = report["proof_boundary"]
+        assert "accepted and reset" not in proof
+        assert "returned successfully" not in proof
+        assert "Device state is not established" in proof
+        assert "missing flashed_bytes does not prove an unchanged target" in proof
+        assert (
+            "Installed-image identity, USB CDC/BTP readiness and Peripheral RF behavior "
+            "remain unproven."
+        ) in proof
+    else:
+        assert report["phase"] == "complete"
+        assert report["detail"] is None
+        proof = report["proof_boundary"]
+        assert "programming API and target reset returned successfully" in proof
+        assert "API-level evidence only, not installed-image verification" in proof
+        assert "USB CDC/BTP readiness and Peripheral RF behavior remain separate gates" in proof
 
 
 def test_borrowed_snapshot_must_match_build_and_confirmation(snapshot_case: SnapshotCase) -> None:

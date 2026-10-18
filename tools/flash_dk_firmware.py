@@ -229,8 +229,22 @@ def _write_report(
     debugger_serial: int,
     snapshot: DkFirmwareSnapshot,
     flashed_bytes: int | None,
+    phase: str,
+    cleanup_detail: str | None,
 ) -> Path:
     finished_at = datetime.now(UTC)
+    if outcome == "command-succeeded":
+        proof_boundary = (
+            "The J-Link programming API and target reset returned successfully for the validated "
+            "image. This is API-level evidence only, not installed-image verification. USB CDC/BTP "
+            "readiness and Peripheral RF behavior remain separate gates."
+        )
+    else:
+        proof_boundary = (
+            "The attempt did not complete successfully. Device state is not established by this "
+            "report; missing flashed_bytes does not prove an unchanged target. Installed-image "
+            "identity, USB CDC/BTP readiness and Peripheral RF behavior remain unproven."
+        )
     return write_json_report(
         reports_root,
         "firmware-flash-dk",
@@ -240,6 +254,8 @@ def _write_report(
             "finished_at_utc": finished_at.isoformat(),
             "outcome": outcome,
             "detail": detail,
+            "phase": phase,
+            "cleanup_detail": cleanup_detail,
             "target": NRF52840DK_TARGET.name,
             "board": NRF52840DK_TARGET.board,
             "method": "SEGGER J-Link SWD",
@@ -251,10 +267,7 @@ def _write_report(
             },
             "zephyr_source": snapshot.manifest.get("zephyr"),
             "flashed_bytes": flashed_bytes,
-            "proof_boundary": (
-                "The J-Link accepted and reset the validated image. USB CDC/BTP readiness and "
-                "Peripheral RF behavior remain separate gates."
-            ),
+            "proof_boundary": proof_boundary,
         },
         now=finished_at,
     )
@@ -306,42 +319,48 @@ def _flash_snapshot(
     started_at = datetime.now(UTC).isoformat()
     programmer = PyLinkFirmwareProgrammer(library_path, debugger_serial)
     flashed_bytes: int | None = None
+    phase = "snapshot_verify"
+    primary_error: Exception | None = None
+    cleanup_error: Exception | None = None
     try:
         print(f"Selected DK J-Link serial: {debugger_serial}")
         print(f"Validated HEX: {snapshot.original_hex_path}")
         print(f"HEX SHA-256: {snapshot.hex_sha256}")
         snapshot.verify(snapshot.hex_sha256)
+        phase = "open"
         programmer.open()
+        phase = "snapshot_verify"
         snapshot.verify(snapshot.hex_sha256)
+        phase = "flash_and_reset"
         flashed_bytes = programmer.flash_hex(snapshot.hex_path, NRF52840DK_TARGET.application_start)
     except (DkFlashError, OSError, TargetResetError) as error:
-        report = _write_report(
-            reports_root,
-            started_at=started_at,
-            outcome="environment-failure",
-            detail=str(error),
-            debugger_serial=debugger_serial,
-            snapshot=snapshot,
-            flashed_bytes=flashed_bytes,
-        )
-        raise DkFlashError(f"DK firmware flash failed; report: {report}") from error
+        primary_error = error
     finally:
         try:
             programmer.close()
-        except TargetResetError as error:
-            if flashed_bytes is not None:
-                raise DkFlashError(
-                    f"DK firmware flashed but J-Link close failed: {error}"
-                ) from error
+        except (OSError, TargetResetError) as error:
+            cleanup_error = error
+
+    error = primary_error if primary_error is not None else cleanup_error
+    if primary_error is None:
+        phase = "close" if cleanup_error is not None else "complete"
     report = _write_report(
         reports_root,
         started_at=started_at,
-        outcome="command-succeeded",
-        detail=None,
+        outcome="environment-failure" if error is not None else "command-succeeded",
+        detail=str(error) if error is not None else None,
         debugger_serial=debugger_serial,
         snapshot=snapshot,
         flashed_bytes=flashed_bytes,
+        phase=phase,
+        cleanup_detail=(
+            f"{type(cleanup_error).__name__}: {cleanup_error}"
+            if cleanup_error is not None
+            else None
+        ),
     )
+    if error is not None:
+        raise DkFlashError(f"DK firmware flash failed; report: {report}") from error
     print(f"DK firmware flash command succeeded ({flashed_bytes} bytes); report: {report}")
 
 
