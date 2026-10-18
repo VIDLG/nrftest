@@ -272,6 +272,7 @@ def provision_dk(
     contract_path: Path,
     attestation_path: Path,
     manifest_path: Path | None = None,
+    recover_debugger: str | None = None,
 ) -> Path:
     """Flash explicitly, then prove the installed image through BTP attestation."""
     started_at = datetime.now(UTC)
@@ -279,37 +280,78 @@ def provision_dk(
     outcome = "failure"
     detail: str | None = None
     confirmed_sha256 = confirmed_sha256.strip().casefold()
-    evidence: dict[str, object] = {"confirmed_hex_sha256": confirmed_sha256}
+    recovery: dict[str, object] | None = None
+    if recover_debugger is not None:
+        recovery = {
+            "authorization_serial": recover_debugger,
+            "debugger_serial_readback": None,
+            "unsecure_prompts": [],
+            "uicr_readback": None,
+            "phase": "authorization",
+            "eraseall_proven": False,
+            "primary_detail": None,
+            "cleanup_detail": None,
+        }
+    evidence: dict[str, object] = {
+        "confirmed_hex_sha256": confirmed_sha256,
+        "recovery": recovery,
+    }
+    phase = "authorization"
     try:
         serial = _provision_serial(settings)
+        if recover_debugger is not None and recover_debugger != serial:
+            raise ProvisionError(
+                "recovery authorization must exactly match configured DK debugger serial "
+                + f"{serial}"
+            )
+        phase = "lease"
         with DeviceLease("jlink", serial, purpose="provision") as lease:
             evidence["device_identity"] = lease.identity
+            phase = "snapshot"
             with snapshot_dk_firmware(
                 settings, confirmed_sha256, manifest_path=manifest_path
             ) as snapshot:
+                phase = "preflight"
                 expected = _preflight(snapshot, contract_path, evidence)
                 if attestation_path.exists() or attestation_path.is_symlink():
                     raise ProvisionError(
                         f"attestation output already exists or is linked: {attestation_path}"
                     )
                 lease.require("jlink", serial)
+                phase = "flash"
+                if recovery is not None:
+                    recovery["phase"] = phase
+                recovery_options = (
+                    {"recover_debugger": recover_debugger, "recovery_evidence": recovery}
+                    if recover_debugger is not None
+                    else {}
+                )
                 flash_dk_firmware(
                     settings,
                     confirmed_sha256,
                     lease=lease,
                     snapshot=snapshot,
                     manifest_path=manifest_path,
+                    **recovery_options,
                 )
+                phase = "attestation"
                 lease.require("jlink", serial)
                 _attest_dk(settings, output_path=attestation_path, serial=serial, lease=lease)
                 installed = _validate_identity(
                     _load_object(attestation_path, "installed attestation"), "installed attestation"
                 )
                 evidence["installed_identity"] = installed
+                phase = "contract_verify"
                 _assert_identity_matches(expected, installed)
                 outcome = "passed"
+                phase = "complete"
     except Exception as error:
         detail = f"{type(error).__name__}: {error}"
+        if recovery is not None and recovery.get("primary_detail") is None:
+            if recovery.get("cleanup_detail") is None:
+                recovery["primary_detail"] = detail
+            if phase != "flash":
+                recovery["phase"] = phase
 
     report = write_json_report(
         reports_root,
@@ -320,6 +362,13 @@ def provision_dk(
             "finished_at_utc": datetime.now(UTC).isoformat(),
             "outcome": outcome,
             "detail": detail,
+            "phase": phase,
+            "primary_detail": (
+                recovery.get("primary_detail")
+                if phase == "flash" and recovery is not None
+                else detail
+            ),
+            "cleanup_detail": recovery.get("cleanup_detail") if recovery is not None else None,
             "proof": "post-flash installed-image attestation",
             "contract": str(contract_path),
             "attestation": str(attestation_path),
@@ -338,6 +387,7 @@ class ProvisionArguments(argparse.Namespace):
     contract: Path | None = None
     attestation: Path | None = None
     manifest: Path | None = None
+    recover_debugger: str | None = None
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -351,6 +401,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     _ = parser.add_argument("--contract", type=Path, required=True)
     _ = parser.add_argument("--attestation", type=Path, required=True)
+    _ = parser.add_argument(
+        "--recover-debugger",
+        help=(
+            "authorize at most one destructive J-Link unsecure request for this exact "
+            "canonical debugger serial, then flash and verify UICR APPROTECT before release"
+        ),
+    )
     return parser
 
 
@@ -367,6 +424,11 @@ def main() -> int:
             contract_path=arguments.contract,
             attestation_path=arguments.attestation,
             manifest_path=arguments.manifest,
+            **(
+                {"recover_debugger": arguments.recover_debugger}
+                if arguments.recover_debugger is not None
+                else {}
+            ),
         )
     except (ConfigError, DkFlashError, ProvisionError, TelemetryError) as error:
         print(f"DK provisioning error: {error}", file=sys.stderr)

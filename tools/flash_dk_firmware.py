@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
+from uuid import uuid4
 
 from host.nrftest.resource_lease import DeviceLease, ResourceLeaseError, canonical_identity
 from host.nrftest.target_reset import PyLinkFirmwareProgrammer, TargetResetError
@@ -231,6 +232,8 @@ def _write_report(
     flashed_bytes: int | None,
     phase: str,
     cleanup_detail: str | None,
+    primary_detail: str | None,
+    recovery: dict[str, object] | None,
 ) -> Path:
     finished_at = datetime.now(UTC)
     if outcome == "command-succeeded":
@@ -256,6 +259,8 @@ def _write_report(
             "detail": detail,
             "phase": phase,
             "cleanup_detail": cleanup_detail,
+            "primary_detail": primary_detail,
+            "recovery": recovery,
             "target": NRF52840DK_TARGET.name,
             "board": NRF52840DK_TARGET.board,
             "method": "SEGGER J-Link SWD",
@@ -280,9 +285,18 @@ def flash_dk_firmware(
     lease: DeviceLease | None = None,
     snapshot: DkFirmwareSnapshot | None = None,
     manifest_path: Path | None = None,
+    recover_debugger: str | None = None,
+    recovery_evidence: dict[str, object] | None = None,
 ) -> None:
     """Flash private validated bytes under owned or validated borrowed DK ownership."""
     debugger_serial = _debugger_serial(settings)
+    if recover_debugger is not None:
+        if recover_debugger != str(debugger_serial):
+            raise DkFlashError("recovery authorization must exactly match debugger serial")
+        if lease is None or lease.purpose != "provision" or snapshot is None:
+            raise DkFlashError("recovery requires a provision-owned lease and preflight snapshot")
+        if recovery_evidence is None:
+            recovery_evidence = {"authorization_serial": recover_debugger}
     try:
         with ExitStack() as stack:
             if lease is None:
@@ -306,18 +320,29 @@ def flash_dk_firmware(
                 )
             snapshot.verify(confirmed_sha256)
             lease.require("jlink", str(debugger_serial))
-            _flash_snapshot(settings, debugger_serial, snapshot)
+            _flash_snapshot(
+                settings,
+                debugger_serial,
+                snapshot,
+                recover_debugger=recover_debugger,
+                recovery_evidence=recovery_evidence,
+            )
     except ResourceLeaseError as error:
         raise DkFlashError(str(error)) from error
 
 
 def _flash_snapshot(
-    settings: dict[str, ResolvedValue], debugger_serial: int, snapshot: DkFirmwareSnapshot
+    settings: dict[str, ResolvedValue],
+    debugger_serial: int,
+    snapshot: DkFirmwareSnapshot,
+    *,
+    recover_debugger: str | None = None,
+    recovery_evidence: dict[str, object] | None = None,
 ) -> None:
     library_path = _required_path(settings, "jlink_library")
     reports_root = _required_path(settings, "reports_dir")
     started_at = datetime.now(UTC).isoformat()
-    programmer = PyLinkFirmwareProgrammer(library_path, debugger_serial)
+    programmer: PyLinkFirmwareProgrammer | None = None
     flashed_bytes: int | None = None
     phase = "snapshot_verify"
     primary_error: Exception | None = None
@@ -327,23 +352,57 @@ def _flash_snapshot(
         print(f"Validated HEX: {snapshot.original_hex_path}")
         print(f"HEX SHA-256: {snapshot.hex_sha256}")
         snapshot.verify(snapshot.hex_sha256)
+        phase = "programmer"
+        if recover_debugger is None:
+            programmer = PyLinkFirmwareProgrammer(library_path, debugger_serial)
+        else:
+            phase = "native_log_prepare"
+            log_path = reports_root / "firmware-flash-dk" / f"{uuid4().hex}.jlink.log"
+            if recovery_evidence is not None:
+                recovery_evidence["native_log_path"] = str(log_path)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            phase = "programmer"
+            programmer = PyLinkFirmwareProgrammer(
+                library_path,
+                debugger_serial,
+                recover_debugger=recover_debugger,
+                recovery_evidence=recovery_evidence,
+                native_log_path=log_path,
+            )
         phase = "open"
         programmer.open()
         phase = "snapshot_verify"
         snapshot.verify(snapshot.hex_sha256)
         phase = "flash_and_reset"
         flashed_bytes = programmer.flash_hex(snapshot.hex_path, NRF52840DK_TARGET.application_start)
-    except (DkFlashError, OSError, TargetResetError) as error:
+    except Exception as error:
         primary_error = error
+        if (
+            recover_debugger is not None
+            and programmer is not None
+            and phase in {"open", "flash_and_reset"}
+        ):
+            phase = str(programmer.evidence["phase"])
     finally:
-        try:
-            programmer.close()
-        except (OSError, TargetResetError) as error:
-            cleanup_error = error
+        if programmer is not None:
+            try:
+                programmer.close()
+            except Exception as error:
+                cleanup_error = error
 
     error = primary_error if primary_error is not None else cleanup_error
     if primary_error is None:
         phase = "close" if cleanup_error is not None else "complete"
+    primary_detail = (
+        f"{type(primary_error).__name__}: {primary_error}" if primary_error is not None else None
+    )
+    cleanup_detail = (
+        f"{type(cleanup_error).__name__}: {cleanup_error}" if cleanup_error is not None else None
+    )
+    if recovery_evidence is not None:
+        recovery_evidence.update(
+            phase=phase, primary_detail=primary_detail, cleanup_detail=cleanup_detail
+        )
     report = _write_report(
         reports_root,
         started_at=started_at,
@@ -353,11 +412,9 @@ def _flash_snapshot(
         snapshot=snapshot,
         flashed_bytes=flashed_bytes,
         phase=phase,
-        cleanup_detail=(
-            f"{type(cleanup_error).__name__}: {cleanup_error}"
-            if cleanup_error is not None
-            else None
-        ),
+        cleanup_detail=cleanup_detail,
+        primary_detail=primary_detail,
+        recovery=recovery_evidence,
     )
     if error is not None:
         raise DkFlashError(f"DK firmware flash failed; report: {report}") from error

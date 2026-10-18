@@ -11,6 +11,8 @@ from serial.tools import list_ports
 from host.nrftest.autopts_adapter import SerialIdentity, SerialPort, select_application_port
 
 JLINK_TARGET_DEVICE = "NRF52840_XXAA"
+UICR_APPROTECT_ADDRESS = 0x10001208
+UICR_APPROTECT_DISABLED = 0xFFFFFF5A
 
 
 class TargetResetError(RuntimeError):
@@ -46,19 +48,82 @@ class PyLinkTargetResetDriver:
         self._library_path = library_path
         self._debugger_serial = debugger_serial
         self._link: object | None = None
+        self._native_log_path: Path | None = None
+        self._allow_unsecure = False
+        self._serial_verified = False
+        self._unsecure_denied = False
+        self.unsecure_prompts: list[dict[str, object]] = []
+        self.evidence: dict[str, object] = {
+            "authorization_serial": None,
+            "debugger_serial_readback": None,
+            "unsecure_prompts": self.unsecure_prompts,
+            "uicr_readback": None,
+            "phase": "not_started",
+            "eraseall_proven": False,
+        }
+
+    def _phase(self, phase: str) -> None:
+        self.evidence["phase"] = phase
+
+    def _unsecure_hook(self, title: bytes | None, message: bytes | None, flags: int) -> int:
+        from pylink.enums import JLinkFlags
+
+        affirmative = (
+            self._allow_unsecure
+            and self._serial_verified
+            and self.evidence["phase"] == "connect"
+            and bool(flags & JLinkFlags.DLG_BUTTON_YES)
+        )
+        if affirmative:
+            # Consume before returning into native code; never authorize a second request.
+            self._allow_unsecure = False
+        else:
+            self._unsecure_denied = True
+        response = JLinkFlags.DLG_BUTTON_YES if affirmative else JLinkFlags.DLG_BUTTON_NO
+        self.unsecure_prompts.append(
+            {
+                "title": (title or b"").decode("utf-8", errors="replace"),
+                "message": (message or b"").decode("utf-8", errors="replace"),
+                "flags": flags,
+                "response": "YES" if affirmative else "NO",
+                "phase": self.evidence["phase"],
+            }
+        )
+        return response
 
     def open(self) -> None:
         try:
             import pylink
             from pylink import library
 
+            self._phase("library")
             native_library = library.Library(dllpath=str(self._library_path))
-            link = pylink.JLink(lib=native_library)
+            if not hasattr(native_library.dll(), "JLINK_SetHookUnsecureDialog"):
+                raise TargetResetError("J-Link native library cannot enforce the unsecure policy")
+            link = pylink.JLink(lib=native_library, unsecure_hook=self._unsecure_hook)
             self._link = link
+            self._phase("debugger_open")
             link.open(serial_no=self._debugger_serial)
+            self._phase("debugger_identity")
+            actual_serial = link.serial_number
+            self.evidence["debugger_serial_readback"] = actual_serial
+            if actual_serial != self._debugger_serial:
+                raise TargetResetError(
+                    f"J-Link debugger serial mismatch: expected {self._debugger_serial}, "
+                    + f"got {actual_serial}"
+                )
+            self._serial_verified = True
+            if self._native_log_path is not None:
+                self._phase("native_log")
+                link.set_log_file(str(self._native_log_path))
+            self._phase("interface")
             if not link.set_tif(pylink.enums.JLinkInterfaces.SWD):
                 raise TargetResetError("J-Link rejected the SWD target interface")
+            self._phase("connect")
             link.connect(JLINK_TARGET_DEVICE)
+            if self._unsecure_denied:
+                raise TargetResetError("J-Link unsecure request denied; refusing to continue")
+            self._phase("connected")
         except TargetResetError:
             raise
         except Exception as error:
@@ -113,6 +178,34 @@ class PyLinkTargetResetDriver:
 class PyLinkFirmwareProgrammer(PyLinkTargetResetDriver):
     """Program a validated HEX image through the explicitly selected J-Link."""
 
+    def __init__(
+        self,
+        library_path: Path,
+        debugger_serial: int,
+        *,
+        recover_debugger: str | None = None,
+        recovery_evidence: dict[str, object] | None = None,
+        native_log_path: Path | None = None,
+    ) -> None:
+        super().__init__(library_path, debugger_serial)
+        if recover_debugger is not None and recover_debugger != str(debugger_serial):
+            raise TargetResetError("recovery authorization must exactly match debugger serial")
+        self._recovery = recover_debugger is not None
+        self._open_attempted = False
+        if recovery_evidence is not None:
+            recovery_evidence.update(self.evidence)
+            self.evidence = recovery_evidence
+        self.evidence["authorization_serial"] = recover_debugger
+        self._native_log_path = native_log_path
+        self.evidence["native_log_path"] = str(native_log_path) if native_log_path else None
+        self._allow_unsecure = self._recovery
+
+    def open(self) -> None:
+        if self._recovery and self._open_attempted:
+            raise TargetResetError("recovery permits only one debugger connection attempt")
+        self._open_attempted = True
+        super().open()
+
     def flash_hex(self, path: Path, address: int = 0) -> int:
         if not path.is_file():
             raise TargetResetError(f"firmware HEX does not exist: {path}")
@@ -120,8 +213,29 @@ class PyLinkFirmwareProgrammer(PyLinkTargetResetDriver):
             raise TargetResetError("firmware flash address must not be negative")
         link = self._required_link()
         try:
+            self._phase("application_flash")
             flashed = link.flash_file(str(path), address)
-            link.reset()
+            if self._recovery:
+                if self._unsecure_denied:
+                    raise TargetResetError("J-Link unsecure request denied during programming")
+                # The application may erase UICR. Program this separate word LAST using
+                # J-Link's BeginDownload/EndDownload flash API, not a raw memory write.
+                self._phase("uicr_program")
+                link.flash(UICR_APPROTECT_DISABLED.to_bytes(4, "little"), UICR_APPROTECT_ADDRESS)
+                self._phase("uicr_readback")
+                readback = link.memory_read32(UICR_APPROTECT_ADDRESS, 1)
+                self.evidence["uicr_readback"] = readback
+                if readback != [UICR_APPROTECT_DISABLED] or self._unsecure_denied:
+                    raise TargetResetError(f"UICR APPROTECT verification failed: {readback!r}")
+                self._phase("reset")
+                self.reset_and_halt()
+                if self._unsecure_denied:
+                    raise TargetResetError("J-Link unsecure request denied during reset")
+                self._phase("run")
+                self.run()
+                self._phase("released")
+            else:
+                link.reset()
             return int(flashed)
         except Exception as error:
             raise TargetResetError(
