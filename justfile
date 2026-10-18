@@ -103,21 +103,50 @@ toolchain-paths:
 check-tools:
     python tools/config.py check-tools
 
-# Build the Tester directly from the locked Zephyr source.
+# Build the PCA10059 Tester directly from the locked Zephyr source.
 firmware-build: require-local-config
-    python -m tools.build_firmware
+    python -m tools.build_firmware --target pca10059
+
+# Build the nRF52840 DK Tester for direct J-Link/SWD programming.
+firmware-build-dk: require-local-config
+    python -m tools.build_firmware --target nrf52840dk
+
+# Two-pass attested DK image from safe caller-owned inputs; building is not BleHub RF admission.
+# Output is isolated in images/<image_id>; this never flashes the result.
+firmware-build-dk-image declaration profile: require-local-config
+    python -m tools.build_firmware --target nrf52840dk --image-declaration "{{declaration}}" --rf-profile "{{profile}}"
+
+# Publish expected build identity only; never substitutes for physical attestation.
+firmware-export-contract manifest declaration profile output: require-local-config
+    python -m tools.export_fixture_contract --manifest "{{manifest}}" --image-declaration "{{declaration}}" --rf-profile "{{profile}}" --output "{{output}}"
+
+# Revalidate the selected artifact and tracked contract without changing either.
+firmware-check-contract manifest declaration profile contract: require-local-config
+    python -m tools.export_fixture_contract --manifest "{{manifest}}" --image-declaration "{{declaration}}" --rf-profile "{{profile}}" --output "{{contract}}" --check
 
 # Package the validated Tester HEX for the stock PCA10059 USB bootloader.
 firmware-package: require-local-config
     python -m tools.package_firmware
 
-# Flash the package after explicit bootloader-port and SHA identity checks.
+# Flash the PCA10059 package after explicit bootloader-port and SHA identity checks.
 firmware-flash port package_sha256: require-local-config
     python -m tools.flash_firmware --port "{{port}}" --confirm-sha256 "{{package_sha256}}"
+
+# Flash the nRF52840 DK HEX directly through the configured J-Link serial identity.
+firmware-flash-dk manifest package_sha256: require-local-config
+    python -m tools.flash_dk_firmware --manifest "{{manifest}}" --confirm-sha256 "{{package_sha256}}"
+
+# Explicitly flash a DK and require post-flash installed-image attestation.
+firmware-provision-dk manifest hex_sha256 contract attestation: require-local-config
+    python -m tools.provision_dk_firmware --manifest "{{manifest}}" --confirm-sha256 "{{hex_sha256}}" --contract "{{contract}}" --attestation "{{attestation}}"
 
 # Validate a Profile contract and print its identity, semantic signature, and source checksum.
 profile-check profile="profiles/blehub-nrf-basic-v1.json":
     python -m tools.profile_check --profile "{{profile}}"
+
+# Capture installed image identity through BTP without flashing, reset, or RF setup.
+host-attestation output port="":
+    python -m host.nrftest.cli attestation --port "{{port}}" --output "{{output}}"
 
 # Run the formal cross-platform Host API doctor and verify the resident Profile.
 host-doctor port="" profile="profiles/blehub-nrf-basic-v1.json":

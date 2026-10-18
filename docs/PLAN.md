@@ -5,6 +5,8 @@
 - 计划状态：**已批准，Phase 0–4 已完成，Phase 5 进行中**。
 - 当前主线：Zephyr Bluetooth Tester + Bluetooth Test Protocol（BTP）+ 跨平台 Python Host。
 - 当前阶段：Windows x64 Phase 5 Host gate 已通过；跨平台源码/配置审计已加固全 Host AutoPTS 独占、固定 checkout 导入、DFU identity、setup preflight、Telemetry 和跨平台 Just 入口。Windows VC++ Runtime 已改由 Pixi `win-64` 环境直接管理；Nordic device-lib managed-install receipt 仅记录显式 UAC provisioning 来源，不替代 `host-doctor`/`firmware-flash` 功能证据，也不推翻已通过的 Windows Host gate。Zephyr Tester 修复已集成并 push 到 `VIDLG/zephyr` 的固定 commit，nrftest 已完成 fork 纯净配置的重新构建和 package 验证，尚未刷写并重跑 RF；旧 v4.4.2 RF 结果不能外推到新 commit。macOS Apple Silicon 与 Linux x64 实机门尚未执行；固定 AutoPTS pending-command/stop 无硬截止时间仍需独立设计决策。Phase 5 整体未通过。
+- BleHub RF admission 的 maintained attested fault policy 已前向统一为 multifunction v2（见 §8.2）；通用 builder 的安全机制不限制调用方 image family；不维护 v1 read-hold/watchdog 镜像兼容。普通 PCA10059 非 attested build/package/DFU 和普通 DK transport build 保留。v2 源码须先 review/提交并更新 lock，再执行 clean build/export/硬件门；以下历史 Phase gate 不能替代 v2 same-candidate 证据。
+- 2026-10-03 增加了独立的 nRF52840 DK profile：Zephyr `nrf52840dk/nrf52840`、J-Link/SWD 直接烧录、J-Link OB UART bridge transport。PCA10059 DFU profile 保持不变；已有 2026-10-18 A/B 真正两遍构建及 export/check 的本机产物记录（`.work/firmware-v2-build-82f7b2b0/`，无 installed proof）；该记录对应旧 Zephyr `82f7b2b0e63960f18fed3fff3ab376b0ef443cb9`，不是当前 `433a6f37340990f96f597ed2a542224ff1460c9c` 候选或 nrftest committed-tree 的重放证据，也不证明 DK flash、BTP readiness 或 RF 通过。Host 识别 PCA10059 `2FE3:0004` 和 DK J-Link OB `1366:1061`，多板时仍必须由本机 serial/port 配置消歧。
 - 旧的 Nordic Connectivity、`pc-ble-driver-py` 和 Blatann 实现已完整迁入 `archive/connectivity-blatann-2026-09-06/`，不再是活动实现，也不能用其历史结果证明 BTP 主线通过。
 - 本计划只约束 `nrftest`，不修改 BleHub 的公共 API、production backend 或架构文档。经用户明确批准，BleHub 可在自己的仓库中维护独立、通用、参数化的 HIL consumer；这不建立两个项目之间的代码、仓库或进程依赖。
 - 如果实施中需要偏离本计划的协议、拓扑、硬件角色、验证门或归档边界，必须停止并通知用户，得到明确批准后再修改计划和继续实施。
@@ -107,7 +109,9 @@ Host 不加载平台 Bluetooth API，不接管 USB HCI interface，也不依赖 
 - 是否准备向上游贡献；
 - 对兼容性和维护成本的影响。
 
-未经批准不得直接实现私有 BTP 扩展。
+未经批准不得直接实现私有 BTP 扩展。当前用户已批准 attested multifunction v2 的
+READ/write/CCC fault 测试扩展；其精确 identity、版本和 clean-source 构建边界见 §8.2。
+这不授权新增另一套通用 BTP Client，也不将私有测试扩展视为生产 BLE API。
 
 ---
 
@@ -117,8 +121,8 @@ Host 不加载平台 Bluetooth API，不接管 USB HCI interface，也不依赖 
 
 第一版应实现：
 
-- PCA10059/nRF52840 Dongle 运行 Zephyr Bluetooth Tester 或基于它裁剪的固件；
-- PC 通过 USB CDC/UART 与设备交换 BTP command、response 和 event；
+- PCA10059/nRF52840 Dongle 或 nRF52840 DK 运行 Zephyr Bluetooth Tester 或基于它裁剪的固件；
+- PC 通过板卡对应的 USB CDC/UART transport 与设备交换 BTP command、response 和 event；
 - 同一个 Python Host API 在 Windows、macOS 和 Linux 上工作；
 - BTP Core capability handshake；
 - BTP GAP controller information、power、advertising 和 disconnect；
@@ -159,7 +163,7 @@ Host 不加载平台 Bluetooth API，不接管 USB HCI interface，也不依赖 
 
 - **外部 HIL Runner**：位于 `nrftest` 和 DUT 项目之外，协调两个独立进程并关联两侧证据；可以是人工操作、CI job 或独立编排器。
 - **nrftest Host**：跨平台 Python 程序，优先复用 AutoPTS `pybtp`，只拥有 Profile 映射、fixture API、Telemetry 和 Recovery 等项目语义。
-- **nRF BTP Peripheral**：PCA10059，运行 Zephyr Bluetooth Tester/BTP Server 和 BLE Peripheral Stack。
+- **nRF BTP Peripheral**：PCA10059 或 nRF52840 DK，运行 Zephyr Bluetooth Tester/BTP Server 和 BLE Peripheral Stack。
 - **BleHub DUT Central**：被测试的 BleHub Central 实现。
 - **Central Controller**：BleHub 所在平台实际使用的蓝牙 controller。
 
@@ -335,11 +339,11 @@ Shell 和 BTP 都可以运行在跨平台串口上，但 BTP 更适合自动化�
 
 | 项目 | 初始选择 |
 |---|---|
-| Board | Nordic nRF52840 Dongle，PCA10059 |
+| Board profiles | Nordic nRF52840 Dongle（PCA10059）和 nRF52840 DK |
 | SoC | nRF52840，单核 |
 | Device role | 完整 BLE Peripheral，而不是纯 HCI adapter |
-| Physical connection | PCA10059 原生 USB；必要时外接 USB-UART adapter |
-| BTP transport | 首选 USB CDC ACM 虚拟串口；必要时使用板级 UART |
+| Physical connection | PCA10059 原生 USB，或 DK 板载 J-Link OB 的 SWD/UART bridge |
+| BTP transport | PCA10059 USB CDC ACM，或 DK J-Link OB UART bridge CDC |
 | BLE Host | Zephyr Bluetooth Host，在 nRF52840 上运行 GAP/GATT Server |
 | BLE Controller | Zephyr Bluetooth Controller/Link Layer，在同一 nRF52840 上驱动 Radio |
 | Firmware control | Zephyr Bluetooth Tester/BTP Server |
@@ -422,7 +426,48 @@ MCUboot + `mcumgr` serial recovery 可以作为后续升级方案，但首次安
 
 当前活动目录的 `firmware/app/pca10059.conf` 明确设置 `CONFIG_TEST_LOGGING_DEFAULTS=n`、`CONFIG_LOG=n`、`CONFIG_CONSOLE=n` 和 `CONFIG_PRINTK=n`；fork 的 Tester `prj.conf` 不再强制 Debug log choice，正式 BTP CDC 不输出普通 logging/console 文本。断言仍启用但无 verbose 文本；调试日志必须使用独立配置和独立 transport。Phase 0 stock 基线为 Flash `393484 B`、RAM `95256 B`，HEX SHA-256 `4a1a79fc123082a3ec987df10e566b4432a401aeee0bda351f7a50d9dff20308`，DFU ZIP SHA-256 `d53fa63143ad862de23cff4dcc3af68e538f94feafa1fcadb37e295029b25326`；它保留为控制面和 stock 行为对照。
 
-Phase 4 的 project-managed candidate 使用固定 upstream 加组合 patch；该 patch 及对应产物仅作为历史证据保留。当前默认 `firmware-build`、`firmware-package` 和 `firmware-flash` 指向 `VIDLG/zephyr` 固定集成 commit `f530afbe09cb3b3d96dee432676aaafd56a8a93d`，构建时不复制 Tester、不应用本地 patch；manifest 记录 repository、commit 和 `tester_patch=null`。集成内容保持 BTP wire 不变，包含 single-subscriber/native status 修复、Service 0-based slot 修正和容量保护。切换 fork 后必须重新生成并验证 HEX/DFU identity，旧 v4.4.2 产物和 RF 证据不能外推。历史 patch 位于 [`firmware/patches/archive/`](../firmware/patches/archive/)，迁移说明见 [`2026-09-11-zephyr-fork-integration.md`](research/2026-09-11-zephyr-fork-integration.md)，纯净配置验证见 [`2026-09-11-zephyr-fork-pure-configuration.md`](research/2026-09-11-zephyr-fork-pure-configuration.md)。
+Phase 4 的 project-managed candidate 使用固定 upstream 加组合 patch；该 patch 及对应产物仅作为历史证据保留。2026-09-11 的 `firmware-build`、`firmware-package` 和 `firmware-flash` 集成候选是 `VIDLG/zephyr` commit `f530afbe09cb3b3d96dee432676aaafd56a8a93d`；该记录保留为历史证据，不是当前 revision pin。构建时不复制 Tester、不应用本地 patch；manifest 记录 repository、commit 和 `tester_patch=null`。集成内容保持 BTP wire 不变，包含 single-subscriber/native status 修复、Service 0-based slot 修正和容量保护。切换 fork 后必须重新生成并验证 HEX/DFU identity，旧 v4.4.2 产物和 RF 证据不能外推。历史 patch 位于 [`firmware/patches/archive/`](../firmware/patches/archive/)，迁移说明见 [`2026-09-11-zephyr-fork-integration.md`](research/2026-09-11-zephyr-fork-integration.md)，纯净配置验证见 [`2026-09-11-zephyr-fork-pure-configuration.md`](research/2026-09-11-zephyr-fork-pure-configuration.md)。
+
+**Maintained attested multifunction v2 policy：**
+
+- `firmware-build-dk-image` 接收 caller-owned declaration/profile，不以 image family、
+  version、精确 capability 列表或五角色布局限制通用构建。安全机制保留字段形状、
+  safe text、受支持 board、profile 身份一致性、输出目录和 wire 预算检查。
+  [`tools/blehub_fixture_policy.py`](../tools/blehub_fixture_policy.py) 是独立具名 admission，
+  由 contract export/provision 调用，仍仅授权 v2 A/B 配对：
+  `nrf-multifunction-rf-v2-a/b`、string image version `"2"`、
+  `blehub-nrf52840-multifunction-v2-a/b`，fixture role 保持 `multifunction-rf`。
+  构建成功不等于 BleHub RF admission，没有 plugin/registry 或未知 family 的隐式授权。
+- READ/write/CCC 使用同一 nonblocking fault engine。通用 settings 只接收现有五个
+  必需键及可选 `BT_TESTING_ATT_FAULT_REGRESSION=n`，按键限定安全字符串值；两个 fault
+  开关须同时开/关，attestation 开启、`BT_MAX_CONN=1` 和 `BT_EATT=n` 是机制限制。
+  正式 fault renderer 强制 regression-off，两遍 resolved config 均检查；未知 CFG、
+  注入字符串、旧 read-hold 和 regression-on 不接受。BleHub admission 另要求 fault
+  开启及五角色布局，精确有序的 11 capabilities 和完整 settings 见
+  [`README.md`](../README.md#声明式-multifunction-fault-v2-镜像)。
+- Attestation schema 1 与 normalized SHA-256 slot 不变；唯一 renderer 输出 16 slots，
+  capability 名最多 32 UTF-8 bytes、五文本合计最多 320 bytes，实际 payload 必须满足
+  `75 + T + N + S <= 1019`，超限拒绝而不截断。
+- 构建只消费 clean locked Zephyr checkout；West modules、AutoPTS、SDK 保留既有严格门。
+  setup/verify 无 dirty allowlist，任何未忽略的 untracked 文件（包括遗留 `read_hold/`
+  harness）都必须拒绝，不自动删除、重置或放宽。两遍构建检查 source/config/overlay/lock
+  漂移；export/provision 拒绝 dirty、缺失或非当前 lock 的 source provenance。
+  Source audit schema 2 的 inventory/逐文件 hash/归档同时覆盖 Tester、Bluetooth host
+  及公共 Bluetooth headers，显式要求 `att.c`、`att_fault.h/.inc` 等必要 fault inputs；
+  旧 Tester-only audit 不能授权 v2。此 scope 不等同于完整 Zephyr/SDK 或实际 compiler
+  dependency closure 的证明，不以 source inventory 代替真实构建。
+- Zephyr v2 源码须先完成 review/commit，再更新 `upstream.lock.toml` 与 West completion
+  marker，验证后才 build/export。不得锁定不存在的 commit，或用草稿、旧 hash、单测
+  代替该候选的真实 artifact、installed-image attestation 与 RF 证据。
+- nrftest 的 builder 来源先由独立重放 receipt 记录，而不是加入 manifest 自身 hash
+  循环：最终 pin 审查、源码提交后，从 committed tree 重放，并记录 nrftest commit/tree、
+  工作树状态、外部 pins、caller 输入摘要、命令及输出摘要。旧工作树单测/构建不追认为
+  新提交候选已通过。当前 lock 已更新至审查批准的 Zephyr
+  `433a6f37340990f96f597ed2a542224ff1460c9c`；实际 build/export 重放须在 main 同步
+  canonical 后另行执行，本轮仅验证源码/单测，不执行真实构建、硬件或 RF。
+
+普通 PCA10059 非 attested build/package/DFU 与普通 DK transport build 仍保留，
+不受 v2 A/B identity 的限制。旧 artifact 和研究报告保留，但不再授权 v1 fault 构建。
 
 官方入口：
 
@@ -432,19 +477,18 @@ Phase 4 的 project-managed candidate 使用固定 upstream 加组合 patch；�
 
 ### 8.3 版本固定规则
 
-当前正式基线使用 `VIDLG/zephyr` 专用 fork，不使用 NCS 所携带的 Zephyr，也不在 nrftest 构建时应用本地 patch：
+当前源码使用 `VIDLG/zephyr` 专用 fork，不使用 NCS 所携带的 Zephyr，也不在 nrftest
+构建时应用本地 patch。Zephyr/AutoPTS repository、完整 commit、SDK version 和 GNU
+工具链以 [`upstream.lock.toml`](../upstream.lock.toml) 为唯一当前 pin；本文不复制第二份
+易漂移的 revision 表。locked revision 尚未包含已审查提交的 v2 实现时，不能将其称为
+v2 构建基线；按 §8.2 的 review → commit → lock → verify → build 顺序推进。
 
-```text
-Zephyr repository: https://github.com/VIDLG/zephyr.git
-Zephyr commit:     f530afbe09cb3b3d96dee432676aaafd56a8a93d
-Zephyr base:       upstream Zephyr main at fork creation (not a runtime pin)
-Zephyr SDK:        1.0.1
-GNU target:        arm-zephyr-eabi
-AutoPTS repository:https://github.com/auto-pts/auto-pts.git
-AutoPTS commit:    54e81c7f3495bce72e5f688e9c996b85b8272799
-```
-
-Zephyr、SDK 和 AutoPTS 固定值记录在 `upstream.lock.toml`；Windows portable Host 工具的版本、来源、下载 URL、SHA-256、安装内相对路径和许可证记录在 `host-tools.lock.toml`；Nordic nRF Util CLI 与 `nrf5sdk-tools` command package 的三平台下载、版本、commit、SHA-256、许可证和禁止重新分发政策记录在 `firmware-tools.lock.toml`。当前 Zephyr 固定为 `VIDLG/zephyr` commit `f530afbe09cb3b3d96dee432676aaafd56a8a93d`；fork 中已集成 nrftest 所需 Tester 修复，nrftest 默认不再应用本地 patch。切换 fork 后必须重新完成 build/package/flash、BTP Core、GAP/GATT 和 RF 验证；旧 upstream v4.4.2 结果只保留作历史对照。当前 Windows 机器保留已有 `E:\dev\v3.4.0` NCS workspace，但 setup 不读取或修改它的 Zephyr source。
+Windows portable Host 工具的版本、来源、下载 URL、SHA-256、安装内相对路径和许可证
+记录在 `host-tools.lock.toml`；Nordic nRF Util CLI 与 `nrf5sdk-tools` command package
+的三平台下载、版本、commit、SHA-256、许可证和禁止重新分发政策记录在
+`firmware-tools.lock.toml`。切换候选后必须重新完成适用的 build/package/flash、BTP
+Core、GAP/GATT 和 RF 验证；旧 upstream v4.4.2、2026-09-11 fork 候选和 v1 fault
+结果只保留作历史对照。setup 不读取或修改已有的独立 NCS workspace。
 
 Zephyr SDK installer 按执行主机选择基础包：Windows x64 使用 Windows x64 minimal，macOS Apple Silicon 使用 macOS AArch64 minimal，Linux x64 使用 Linux x64 minimal；三者再安装各自主机可执行、但目标均为 nRF52840 ARM 的 `arm-zephyr-eabi` 交叉编译器。普通 build/test 不自动安装，只有显式 setup recipe 执行下载。
 
@@ -545,6 +589,10 @@ pixi run just lint
 pixi run just test
 pixi run just profile-check
 pixi run just firmware-build
+pixi run just firmware-build-dk
+pixi run just firmware-build-dk-image <image-declaration.json> <canonical-rf-profile.json>
+pixi run just firmware-export-contract <manifest.json> <image-declaration.json> <canonical-rf-profile.json> <new-contract.json>
+pixi run just firmware-check-contract <manifest.json> <image-declaration.json> <canonical-rf-profile.json> <contract.json>
 pixi run just firmware-package
 pixi run just firmware-flash <明确设备选择参数>
 pixi run just btp-doctor <可选端口/设备选择参数>
@@ -1529,7 +1577,12 @@ archive/connectivity-blatann-2026-09-06/
 
 ## 23. 当前下一步
 
-Phase 0 和 Phase 1 已于 2026-09-08 通过，Phase 2、Phase 3 和 Phase 4 已于 2026-09-09 通过。当前 fork 集成候选使用 `VIDLG/zephyr` commit `f530afbe09cb3b3d96dee432676aaafd56a8a93d`；其纯净配置 build/package 已通过，RF 尚未执行，旧 upstream v4.4.2 的 unsigned DFU ZIP SHA-256 `3393e36271aa31f4d93a6802765cb364030c482c51524961460539446fbb6715` 仅作历史对照。以下 Phase 4 事实均属于旧 v4.4.2 候选：它曾重跑通过两种 write 和 `Notification → Indication → Notification`。一次 Profile A 标准 removal 后构建不同 Profile B 通过，但 Profile B 随后的标准 BTP `Set Value` 失败，证明该 one-shot 实验后必须退出当前 boot。人工重新上电一次后，canonical Profile A fresh provision 和 10-cycle resident lifecycle 已通过；正常 10 轮之间没有 reset、拔插或 rebuild：
+当前 attested fault 工作按 §8.2 前向推进 v2：先 review/提交实际 Zephyr 源码并更新 lock
+和 West completion marker，再执行 clean build/export 及对应 installed-image/RF gate。
+遗留 untracked `read_hold/` harness 会阻止 clean gate；由源码所有者明确处理，不通过
+builder/setup allowlist、自动删除或纳入候选 commit 来绕过。以下阶段记录保留历史边界。
+
+Phase 0 和 Phase 1 已于 2026-09-08 通过，Phase 2、Phase 3 和 Phase 4 已于 2026-09-09 通过。2026-09-11 fork 集成记录使用 `VIDLG/zephyr` commit `f530afbe09cb3b3d96dee432676aaafd56a8a93d`；其当时的纯净配置 build/package 已通过、RF 尚未执行，不代表当前 lock 或 v2 已通过；旧 upstream v4.4.2 的 unsigned DFU ZIP SHA-256 `3393e36271aa31f4d93a6802765cb364030c482c51524961460539446fbb6715` 仅作历史对照。以下 Phase 4 事实均属于旧 v4.4.2 候选：它曾重跑通过两种 write 和 `Notification → Indication → Notification`。一次 Profile A 标准 removal 后构建不同 Profile B 通过，但 Profile B 随后的标准 BTP `Set Value` 失败，证明该 one-shot 实验后必须退出当前 boot。人工重新上电一次后，canonical Profile A fresh provision 和 10-cycle resident lifecycle 已通过；正常 10 轮之间没有 reset、拔插或 rebuild：
 
 | 顺序 | Phase 4 工作 | 状态 | 关键边界 |
 |---:|---|---:|---|
@@ -1559,5 +1612,5 @@ Phase 4 已达到当前退出条件，证据和恢复边界见 [`docs/research/2
 - 不删除归档的 Connectivity 基线；
 - 不修改 BleHub 公共 API、production backend 或架构；BleHub 自有的通用参数化 HIL consumer 不属于 `nrftest` 运行时依赖；
 - 不把当前 Windows 单连接结果扩张为 macOS、Linux、多连接、soak 或 throughput 已通过；
-- 不增加私有 BTP opcode；
+- 不增加未经审查批准的私有 BTP opcode；当前已批准的 v2 fault 扩展仅限 §8.2 的测试范围；
 - 不把在线源码阅读替代为本地构建和真实硬件证据。
