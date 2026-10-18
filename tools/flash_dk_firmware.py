@@ -239,7 +239,8 @@ def _write_report(
     if outcome == "command-succeeded":
         proof_boundary = (
             "The J-Link programming API and target reset returned successfully for the validated "
-            "image. This is API-level evidence only, not installed-image verification. USB CDC/BTP "
+            "image. Target halt confirmation and release also returned successfully. "
+            "This is API-level evidence only, not installed-image verification. USB CDC/BTP "
             "readiness and Peripheral RF behavior remain separate gates."
         )
     else:
@@ -272,6 +273,7 @@ def _write_report(
             },
             "zephyr_source": snapshot.manifest.get("zephyr"),
             "flashed_bytes": flashed_bytes,
+            "flashed_bytes_scope": "legacy flash_file API result, not a byte count",
             "proof_boundary": proof_boundary,
         },
         now=finished_at,
@@ -377,12 +379,8 @@ def _flash_snapshot(
         flashed_bytes = programmer.flash_hex(snapshot.hex_path, NRF52840DK_TARGET.application_start)
     except Exception as error:
         primary_error = error
-        if (
-            recover_debugger is not None
-            and programmer is not None
-            and phase in {"open", "flash_and_reset"}
-        ):
-            phase = str(programmer.evidence["phase"])
+        if programmer is not None and phase in {"open", "flash_and_reset"}:
+            phase = str(getattr(programmer, "evidence", {}).get("phase", phase))
     finally:
         if programmer is not None:
             try:
@@ -418,7 +416,10 @@ def _flash_snapshot(
     )
     if error is not None:
         raise DkFlashError(f"DK firmware flash failed; report: {report}") from error
-    print(f"DK firmware flash command succeeded ({flashed_bytes} bytes); report: {report}")
+    print(
+        f"DK firmware flash command succeeded (J-Link API result: {flashed_bytes}); "
+        f"report: {report}"
+    )
 
 
 class FlashArguments(argparse.Namespace):

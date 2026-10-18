@@ -58,6 +58,7 @@ class PyLinkTargetResetDriver:
             "debugger_serial_readback": None,
             "unsecure_prompts": self.unsecure_prompts,
             "uicr_readback": None,
+            "uicr_readback_scope": "same-download-session-possibly-cached",
             "phase": "not_started",
             "eraseall_proven": False,
         }
@@ -215,27 +216,25 @@ class PyLinkFirmwareProgrammer(PyLinkTargetResetDriver):
         try:
             self._phase("application_flash")
             flashed = link.flash_file(str(path), address)
+            if self._unsecure_denied:
+                raise TargetResetError("J-Link unsecure request denied during programming")
             if self._recovery:
-                if self._unsecure_denied:
-                    raise TargetResetError("J-Link unsecure request denied during programming")
                 # The application may erase UICR. Program this separate word LAST using
                 # J-Link's BeginDownload/EndDownload flash API, not a raw memory write.
                 self._phase("uicr_program")
-                link.flash(UICR_APPROTECT_DISABLED.to_bytes(4, "little"), UICR_APPROTECT_ADDRESS)
+                link.flash_write32(UICR_APPROTECT_ADDRESS, [UICR_APPROTECT_DISABLED])
                 self._phase("uicr_readback")
                 readback = link.memory_read32(UICR_APPROTECT_ADDRESS, 1)
                 self.evidence["uicr_readback"] = readback
                 if readback != [UICR_APPROTECT_DISABLED] or self._unsecure_denied:
                     raise TargetResetError(f"UICR APPROTECT verification failed: {readback!r}")
-                self._phase("reset")
-                self.reset_and_halt()
-                if self._unsecure_denied:
-                    raise TargetResetError("J-Link unsecure request denied during reset")
-                self._phase("run")
-                self.run()
-                self._phase("released")
-            else:
-                link.reset()
+            self._phase("reset")
+            self.reset_and_halt()
+            if self._unsecure_denied:
+                raise TargetResetError("J-Link unsecure request denied during reset")
+            self._phase("run")
+            self.run()
+            self._phase("released")
             return int(flashed)
         except Exception as error:
             raise TargetResetError(

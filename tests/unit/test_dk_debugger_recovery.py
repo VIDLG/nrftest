@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pylink
 import pytest
 from pylink import library
 from pylink.enums import JLinkFlags
+from pylink.errors import JLinkFlashException
+from pylink.jlink import JLink as InstalledJLink
 
 from host.nrftest.resource_lease import DeviceLease
 from host.nrftest.target_reset import (
@@ -40,6 +42,8 @@ class FakeLink:
     flashed_paths: list[Path] = field(default_factory=list)
     flashed_content: list[bytes] = field(default_factory=list)
     lease: DeviceLease | None = None
+    halted_result: bool = True
+    run_result: bool = True
 
     def step(self, name: str) -> None:
         if self.lease is not None:
@@ -81,8 +85,8 @@ class FakeLink:
         self.flashed_content.append(Path(path).read_bytes())
         return 0  # PyLink documents this as an API result, not a byte count.
 
-    def flash(self, data: bytes, address: int) -> int:
-        assert data == b"\x5a\xff\xff\xff"
+    def flash_write32(self, address: int, data: list[int]) -> int:
+        assert data == [0xFFFFFF5A]
         assert address == UICR_APPROTECT_ADDRESS == 0x10001208
         self.step("uicr")
         return 4
@@ -92,18 +96,18 @@ class FakeLink:
         self.step("readback")
         return self.readback
 
-    def reset(self, *, halt: bool = True) -> int:
+    def reset(self, *, halt: bool) -> int:
         assert halt is True
         self.step("reset")
         return 0
 
     def halted(self) -> bool:
         self.step("halted")
-        return True
+        return self.halted_result
 
     def restart(self) -> bool:
         self.step("run")
-        return True
+        return self.run_result
 
     def close(self) -> None:
         self.step("close")
@@ -133,6 +137,54 @@ def _library(tmp_path: Path) -> Path:
     path = tmp_path / "fake-segger-library"
     path.touch()
     return path
+
+
+@pytest.mark.parametrize("end_result", [4096, -1])
+def test_installed_pylink_flash_write32_uses_positional_zero_and_completes_download(
+    monkeypatch: pytest.MonkeyPatch, end_result: int
+) -> None:
+    def forbidden_library(*args, **kwargs):
+        pytest.fail("the installed PyLink wrapper test must never load a native library")
+
+    monkeypatch.setattr(library, "Library", forbidden_library)
+    calls: list[str] = []
+
+    class Native:
+        def JLINKARM_BeginDownload(self, *args, **kwargs):
+            # ctypes without parameter metadata ignores keywords; require one
+            # actual positional zero rather than accepting a flags=0 keyword.
+            assert args == (0,)
+            assert kwargs == {}
+            calls.append("begin")
+
+        def JLINKARM_WriteMemEx(self, address, size, buffer, access):
+            assert calls == ["begin"]
+            assert (address, size, access) == (UICR_APPROTECT_ADDRESS, 4, 4)
+            assert bytes(buffer) == b"\x5a\xff\xff\xff"
+            calls.append("write")
+            return 4
+
+        def JLINKARM_EndDownload(self, *args, **kwargs):
+            assert args == ()
+            assert kwargs == {}
+            assert calls == ["begin", "write"]
+            calls.append("end")
+            return end_result
+
+    # Use the real decorated flash_write32 -> flash_write -> memory_write chain,
+    # but never construct JLink or Library; only the native boundary is fake.
+    link = SimpleNamespace(_dll=Native(), target_connected=lambda: True)
+    link.flash_write = MethodType(InstalledJLink.flash_write, link)
+    link.memory_write = MethodType(InstalledJLink.memory_write, link)
+    if end_result < 0:
+        with pytest.raises(JLinkFlashException):
+            InstalledJLink.flash_write32(link, UICR_APPROTECT_ADDRESS, [UICR_APPROTECT_DISABLED])
+    else:
+        assert (
+            InstalledJLink.flash_write32(link, UICR_APPROTECT_ADDRESS, [UICR_APPROTECT_DISABLED])
+            == end_result
+        )
+    assert calls == ["begin", "write", "end"]
 
 
 @pytest.mark.parametrize("driver_type", [PyLinkTargetResetDriver, PyLinkFirmwareProgrammer])
@@ -189,17 +241,53 @@ def test_unsecure_outside_verified_connect_is_always_no(
     assert fake_link.calls == []
 
 
-def test_normal_flash_preserves_existing_reset_only_path(
-    tmp_path: Path, fake_link: FakeLink
+@pytest.mark.parametrize("failure", [None, "reset", "halted", "not_halted", "run", "not_released"])
+def test_normal_provision_requires_reset_halt_and_release_before_btp_proof(
+    provision_case: ProvisionCase,
+    tmp_path: Path,
+    fake_link: FakeLink,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str | None,
 ) -> None:
+    case = provision_case
+    _prepare_recovery(case, fake_link, monkeypatch, tmp_path)
     fake_link.prompts = 0
-    path = tmp_path / "normal.hex"
-    path.write_bytes(b"normal image")
-    driver = PyLinkFirmwareProgrammer(_library(tmp_path), SERIAL)
-    driver.open()
-    driver.flash_hex(path)
-    driver.close()
-    assert fake_link.calls == ["open", "serial", "swd", "connect", "application", "reset", "close"]
+    fake_link.failures = {failure} if failure is not None else set()
+    fake_link.halted_result = failure != "not_halted"
+    fake_link.run_result = failure != "not_released"
+    if failure is None:
+        case.run(manifest_path=case.manifest)
+    else:
+        with pytest.raises(provision.ProvisionError, match="failed closed"):
+            case.run(manifest_path=case.manifest)
+    expected = ["open", "serial", "swd", "connect", "application", "reset"]
+    if failure != "reset":
+        expected.append("halted")
+    if failure not in {"reset", "halted", "not_halted"}:
+        expected.append("run")
+    expected.append("close")
+    if failure is None:
+        expected.append("attest")
+    assert fake_link.calls == expected
+    assert fake_link.responses == []
+    assert not fake_link.lease.active
+    assert case.attestation.exists() == (failure is None)
+    assert case.report()["outcome"] == ("passed" if failure is None else "failure")
+    paths = list(
+        (Path(str(case.settings["reports_dir"].value)) / "firmware-flash-dk").glob("*.json")
+    )
+    report = json.loads(paths[0].read_bytes())
+    assert report["phase"] == (
+        "complete" if failure is None else "run" if failure in {"run", "not_released"} else "reset"
+    )
+    assert report["recovery"] is None
+    assert report["cleanup_detail"] is None
+    assert (report["primary_detail"] is None) == (failure is None)
+    assert "not a byte count" in report["flashed_bytes_scope"]
+    output = capsys.readouterr().out
+    assert ("J-Link API result: 0" in output) == (failure is None)
+    assert "0 bytes" not in output
 
 
 def _recover(case: ProvisionCase) -> Path:
@@ -302,6 +390,7 @@ def test_recovery_orders_nonvolatile_programming_release_and_btp_contract_proof(
     assert recovery["authorization_serial"] == str(SERIAL)
     assert recovery["debugger_serial_readback"] == SERIAL
     assert recovery["uicr_readback"] == [0xFFFFFF5A]
+    assert recovery["uicr_readback_scope"] == "same-download-session-possibly-cached"
     assert recovery["eraseall_proven"] is False
     assert recovery["unsecure_prompts"][0]["response"] == "YES"
     assert recovery["cleanup_detail"] is None
@@ -348,6 +437,7 @@ def test_recovery_failure_reports_primary_and_cleanup_without_retry_or_attestati
     recovery = report["recovery"]
     assert report["outcome"] == "failure"
     assert recovery["phase"] == phase
+    assert recovery["uicr_readback_scope"] == "same-download-session-possibly-cached"
     assert recovery["primary_detail"]
     assert "injected close failure" in recovery["cleanup_detail"]
     assert "injected close failure" not in recovery["primary_detail"]
