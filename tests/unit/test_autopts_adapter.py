@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from host.nrftest import autopts_adapter, resource_lease
 from host.nrftest.autopts_adapter import (
     APPLICATION_USB_PID,
     APPLICATION_USB_VID,
+    JLINK_OB_USB_PID,
+    JLINK_OB_USB_VID,
     AutoPtsAdapterError,
     AutoPtsEventTimeout,
     AutoPtsSession,
@@ -19,6 +24,8 @@ from host.nrftest.autopts_adapter import (
     load_autopts,
     select_application_port,
 )
+from host.nrftest.interprocess_lock import InterprocessFileLock
+from host.nrftest.resource_lease import DeviceLease, ResourceLeaseError
 
 
 @dataclass
@@ -265,6 +272,18 @@ def _loaded(btp: FakeBtp, controllers: list[FakeController]) -> LoadedAutoPts:
     )
 
 
+@pytest.fixture(autouse=True)
+def isolated_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep real ownership locks test-local and never enumerate attached hardware.
+    monkeypatch.setattr(resource_lease, "RESOURCE_LOCK_ROOT", tmp_path / "resource-locks")
+    monkeypatch.setattr(
+        autopts_adapter,
+        "InterprocessFileLock",
+        lambda: InterprocessFileLock(tmp_path / "autopts-session.lock"),
+    )
+    monkeypatch.setattr(autopts_adapter.list_ports, "comports", lambda: [FakePort("COM13")])
+
+
 def _identity():
     return select_application_port(ports=[FakePort("COM13")])
 
@@ -340,6 +359,25 @@ def test_explicit_non_application_port_is_rejected() -> None:
             port_name="COM7",
             ports=[FakePort("COM7", vid=0x1915, pid=0x521F)],
         )
+
+
+def test_jlink_ob_dk_transport_is_selected_by_usb_identity_and_serial() -> None:
+    selected = select_application_port(
+        serial_number="001050252028",
+        ports=[
+            FakePort(
+                "/dev/cu.usbmodem0010502520281",
+                description="J-Link",
+                hwid="USB VID:PID=1366:1061 SER=001050252028",
+                vid=JLINK_OB_USB_VID,
+                pid=JLINK_OB_USB_PID,
+                serial_number="001050252028",
+            )
+        ],
+    )
+    assert selected.port == "/dev/cu.usbmodem0010502520281"
+    assert selected.vid == JLINK_OB_USB_VID
+    assert selected.pid == JLINK_OB_USB_PID
 
 
 def test_automatic_selection_rejects_multiple_application_devices() -> None:
@@ -622,6 +660,275 @@ def test_start_failure_releases_host_session_ownership(tmp_path: Path) -> None:
     recovered.close()
 
     assert controllers[0].stopped is True
+
+
+@pytest.mark.parametrize(
+    ("kind", "owner_serial", "port"),
+    [
+        ("nrf-usb", "FIXTURE-1", FakePort("COM99")),
+        (
+            "jlink",
+            "123",
+            FakePort("COM99", vid=JLINK_OB_USB_VID, pid=JLINK_OB_USB_PID, serial_number="000123"),
+        ),
+    ],
+    ids=["usb-case-and-port-alias", "jlink-zero-padding-and-port-alias"],
+)
+def test_device_lease_conflict_blocks_before_transport_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    owner_serial: str,
+    port: FakePort,
+) -> None:
+    btp = FakeBtp()
+    factory = Mock(side_effect=AssertionError("controller creation must not occur"))
+    enumerate_ports = Mock(side_effect=AssertionError("serial enumeration must not occur"))
+    initialize_btp = Mock(side_effect=AssertionError("BTP access must not occur"))
+    monkeypatch.setattr(autopts_adapter.list_ports, "comports", enumerate_ports)
+    monkeypatch.setattr(btp, "init", initialize_btp)
+    session = AutoPtsSession(
+        replace(_loaded(btp, []), controller_factory=factory),
+        identity=select_application_port(ports=[port]),
+        log_dir=tmp_path / "logs",
+        socat_path=tmp_path / "socat.exe",
+        platform="win32",
+    )
+    previous_path = os.environ.get("PATH")
+    with DeviceLease(kind, owner_serial, purpose="other fixture user") as owner:
+        try:
+            for _ in range(2):
+                with pytest.raises(AutoPtsAdapterError, match="busy") as caught:
+                    session.start(required_services=("CORE", "GAP"))
+                assert isinstance(caught.value.__cause__, ResourceLeaseError)
+            assert owner.active
+        finally:
+            session.close()
+        assert owner.active
+        with pytest.raises(ResourceLeaseError, match="busy"):
+            DeviceLease(kind, owner_serial, purpose="still blocked").acquire()
+
+    factory.assert_not_called()
+    enumerate_ports.assert_not_called()
+    initialize_btp.assert_not_called()
+    assert os.environ.get("PATH") == previous_path
+    assert not (tmp_path / "logs").exists()
+    assert not (tmp_path / "autopts-session.lock").exists()
+
+
+@pytest.mark.parametrize(
+    ("kind", "serial", "active"),
+    [
+        ("nrf-usb", "fixture-2", True),
+        ("jlink", "123", True),
+        ("nrf-usb", "fixture-1", False),
+    ],
+    ids=["wrong-serial", "wrong-kind", "inactive-matching-lease"],
+)
+def test_borrowed_lease_mismatch_remains_rejected_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    serial: str,
+    active: bool,
+) -> None:
+    owner = DeviceLease(kind, serial, purpose="caller-owned lease")
+    if active:
+        owner.acquire()
+    factory = Mock(side_effect=AssertionError("controller creation must not occur"))
+    enumerate_ports = Mock(side_effect=AssertionError("serial enumeration must not occur"))
+    monkeypatch.setattr(autopts_adapter.list_ports, "comports", enumerate_ports)
+    session = AutoPtsSession(
+        replace(_loaded(FakeBtp(), []), controller_factory=factory),
+        identity=_identity(),
+        log_dir=tmp_path / "logs",
+        socat_path=tmp_path / "socat.exe",
+        platform="win32",
+        lease=owner,
+    )
+    previous_path = os.environ.get("PATH")
+    try:
+        for _ in range(2):
+            with pytest.raises(AutoPtsAdapterError, match="not active for the selected") as caught:
+                session.start(required_services=("CORE", "GAP"))
+            assert isinstance(caught.value.__cause__, ResourceLeaseError)
+            session.close()
+            assert owner.active is active
+    finally:
+        session.close()
+        owner.release()
+
+    factory.assert_not_called()
+    enumerate_ports.assert_not_called()
+    assert os.environ.get("PATH") == previous_path
+    assert not (tmp_path / "logs").exists()
+    assert not (tmp_path / "autopts-session.lock").exists()
+
+
+@pytest.mark.parametrize("borrowed", [False, True], ids=["owned", "borrowed"])
+@pytest.mark.parametrize("failure_stage", ["factory", "controller-start", "service-probe"])
+def test_startup_failure_cleans_up_without_releasing_a_borrowed_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    borrowed: bool,
+    failure_stage: str,
+) -> None:
+    owner = DeviceLease("nrf-usb", "FIXTURE-1", purpose="caller-owned lease")
+    if borrowed:
+        owner.acquire()
+    controllers: list[FakeController] = []
+    btp = FakeBtp(
+        service_probe_error=TimeoutError("injected probe failure")
+        if failure_stage == "service-probe"
+        else None
+    )
+    loaded = _loaded(btp, controllers)
+    stop_calls: list[str] = []
+
+    def factory(arguments: object) -> FakeController:
+        with pytest.raises(ResourceLeaseError, match="busy"):
+            DeviceLease("nrf-usb", "fixture-1", purpose="competing controller").acquire()
+        if failure_stage == "factory":
+            raise RuntimeError("injected factory failure")
+        controller = loaded.controller_factory(arguments)
+
+        def stop() -> None:
+            with pytest.raises(ResourceLeaseError, match="busy"):
+                DeviceLease("nrf-usb", "fixture-1", purpose="competing cleanup").acquire()
+            stop_calls.append("stop")
+            controller.stopped = True
+
+        monkeypatch.setattr(controller, "stop", stop)
+        if failure_stage == "controller-start":
+            monkeypatch.setattr(
+                controller, "start", Mock(side_effect=RuntimeError("injected start failure"))
+            )
+        return controller
+
+    session = AutoPtsSession(
+        replace(loaded, controller_factory=factory),
+        identity=_identity(),
+        log_dir=tmp_path / "failed",
+        socat_path=tmp_path / "socat.exe",
+        platform="win32",
+        lease=owner if borrowed else None,
+    )
+    previous_path = os.environ.get("PATH")
+    error_type = AutoPtsAdapterError if failure_stage == "service-probe" else RuntimeError
+    message = "without a registration fallback" if failure_stage == "service-probe" else "injected"
+    try:
+        with pytest.raises(error_type, match=message):
+            session.start(required_services=("CORE", "GAP"))
+        assert os.environ.get("PATH") == previous_path
+        assert stop_calls == ([] if failure_stage == "factory" else ["stop"])
+        if controllers:
+            assert controllers[0].stopped
+        assert session.cleanup_errors == ()
+        with pytest.raises(AutoPtsAdapterError, match="has not been started"):
+            _ = session.stack
+        session.close()
+        assert stop_calls == ([] if failure_stage == "factory" else ["stop"])
+        if borrowed:
+            assert owner.active
+            with pytest.raises(ResourceLeaseError, match="busy"):
+                DeviceLease("nrf-usb", "fixture-1", purpose="still caller-owned").acquire()
+        else:
+            with DeviceLease("nrf-usb", "fixture-1", purpose="released after failure"):
+                pass
+    finally:
+        session.close()
+        owner.release()
+
+    recovered = AutoPtsSession(
+        _loaded(FakeBtp(), []),
+        identity=_identity(),
+        log_dir=tmp_path / "recovered",
+        socat_path=tmp_path / "socat.exe",
+        platform="win32",
+    )
+    try:
+        recovered.start(required_services=("CORE", "GAP"))
+    finally:
+        recovered.close()
+    assert os.environ.get("PATH") == previous_path
+
+
+@pytest.mark.parametrize("borrowed", [False, True], ids=["owned", "borrowed"])
+@pytest.mark.parametrize("stop_fails", [False, True], ids=["normal-close", "stop-failure"])
+def test_close_keeps_device_lease_through_cleanup_and_preserves_borrowed_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    borrowed: bool,
+    stop_fails: bool,
+) -> None:
+    owner = DeviceLease("nrf-usb", "FIXTURE-1", purpose="caller-owned lease")
+    if borrowed:
+        owner.acquire()
+    controllers: list[FakeController] = []
+    btp = FakeBtp()
+    session = AutoPtsSession(
+        _loaded(btp, controllers),
+        identity=_identity(),
+        log_dir=tmp_path / "logs",
+        socat_path=tmp_path / "socat.exe",
+        platform="win32",
+        lease=owner if borrowed else None,
+    )
+    cleanup_calls: list[str] = []
+    previous_path = os.environ.get("PATH")
+
+    def record_cleanup(operation: str) -> None:
+        with pytest.raises(ResourceLeaseError, match="busy"):
+            DeviceLease("nrf-usb", "fixture-1", purpose="competing cleanup").acquire()
+        cleanup_calls.append(operation)
+
+    try:
+        session.start(
+            required_services=("CORE", "GAP", "GATT"), service_mode=ServiceStartupMode.REGISTER
+        )
+        for service in ("gap", "gatt"):
+            original = getattr(btp, f"core_unreg_svc_{service}")
+
+            def unregister(name: str = service, callback: Callable[[], None] = original) -> None:
+                record_cleanup(name)
+                callback()
+
+            monkeypatch.setattr(btp, f"core_unreg_svc_{service}", unregister)
+        original_stop = controllers[0].stop
+
+        def checked_stop() -> None:
+            record_cleanup("stop")
+            original_stop()
+            if stop_fails:
+                raise RuntimeError("injected stop failure")
+
+        monkeypatch.setattr(controllers[0], "stop", checked_stop)
+        session.close(unregister_services=True)
+        session.close(unregister_services=True)
+        assert cleanup_calls == ["gatt", "gap", "stop"]
+        assert btp.unregister_calls == ["GATT", "GAP"]
+        assert btp.registered_services == set()
+        assert controllers[0].stopped
+        assert os.environ.get("PATH") == previous_path
+        assert session.cleanup_errors == (
+            ("controller stop: RuntimeError: injected stop failure",) if stop_fails else ()
+        )
+        with pytest.raises(AutoPtsAdapterError, match="has not been started"):
+            _ = session.stack
+        if borrowed:
+            assert owner.active
+            with pytest.raises(ResourceLeaseError, match="busy"):
+                DeviceLease("nrf-usb", "fixture-1", purpose="still caller-owned").acquire()
+        else:
+            with DeviceLease("nrf-usb", "fixture-1", purpose="released after close"):
+                pass
+        host_lock = InterprocessFileLock(tmp_path / "autopts-session.lock")
+        host_lock.acquire()
+        host_lock.release()
+        assert not autopts_adapter._PROCESS_SESSION_LOCK.locked()
+    finally:
+        session.close()
+        owner.release()
 
 
 def test_close_restores_an_originally_missing_path(tmp_path: Path, monkeypatch) -> None:

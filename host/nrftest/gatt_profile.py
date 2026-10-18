@@ -71,6 +71,8 @@ class GattProfileSession(Protocol):
 
     def gatt_start_server(self) -> None: ...
 
+    def gatt_reset_server(self) -> None: ...
+
     def gatt_get_attributes(
         self,
         *,

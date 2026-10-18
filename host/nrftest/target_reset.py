@@ -8,13 +8,7 @@ from typing import Protocol
 
 from serial.tools import list_ports
 
-from host.nrftest.autopts_adapter import (
-    APPLICATION_USB_PID,
-    APPLICATION_USB_VID,
-    SerialIdentity,
-    SerialPort,
-    select_application_port,
-)
+from host.nrftest.autopts_adapter import SerialIdentity, SerialPort, select_application_port
 
 JLINK_TARGET_DEVICE = "NRF52840_XXAA"
 
@@ -116,21 +110,41 @@ class PyLinkTargetResetDriver:
         return self._link
 
 
+class PyLinkFirmwareProgrammer(PyLinkTargetResetDriver):
+    """Program a validated HEX image through the explicitly selected J-Link."""
+
+    def flash_hex(self, path: Path, address: int = 0) -> int:
+        if not path.is_file():
+            raise TargetResetError(f"firmware HEX does not exist: {path}")
+        if address < 0:
+            raise TargetResetError("firmware flash address must not be negative")
+        link = self._required_link()
+        try:
+            flashed = link.flash_file(str(path), address)
+            link.reset()
+            return int(flashed)
+        except Exception as error:
+            raise TargetResetError(
+                f"J-Link firmware programming failed for {path}: "
+                + f"{type(error).__name__}: {error}"
+            ) from error
+
+
 def _matching_application_ports(
-    serial_number: str,
+    expected: SerialIdentity,
     ports: Iterable[SerialPort],
 ) -> list[SerialPort]:
     return [
         port
         for port in ports
-        if port.vid == APPLICATION_USB_VID
-        and port.pid == APPLICATION_USB_PID
-        and port.serial_number == serial_number
+        if port.vid == expected.vid
+        and port.pid == expected.pid
+        and port.serial_number == expected.serial_number
     ]
 
 
 def _wait_for_disappearance(
-    serial_number: str,
+    expected: SerialIdentity,
     *,
     ports: Callable[[], Iterable[SerialPort]],
     timeout_seconds: float,
@@ -141,17 +155,17 @@ def _wait_for_disappearance(
     started = monotonic()
     deadline = started + timeout_seconds
     while monotonic() <= deadline:
-        if not _matching_application_ports(serial_number, ports()):
+        if not _matching_application_ports(expected, ports()):
             return monotonic() - started
         sleep(poll_interval_seconds)
     raise TargetResetError(
-        f"application USB identity {APPLICATION_USB_VID:04X}:{APPLICATION_USB_PID:04X} "
-        + f"serial={serial_number} did not disappear within {timeout_seconds:g} seconds"
+        f"application USB identity {expected.vid!r}:{expected.pid!r} "
+        + f"serial={expected.serial_number} did not disappear within {timeout_seconds:g} seconds"
     )
 
 
 def _wait_for_reappearance(
-    serial_number: str,
+    expected: SerialIdentity,
     *,
     ports: Callable[[], Iterable[SerialPort]],
     timeout_seconds: float,
@@ -163,21 +177,25 @@ def _wait_for_reappearance(
     deadline = started + timeout_seconds
     while monotonic() <= deadline:
         available = list(ports())
-        matches = _matching_application_ports(serial_number, available)
+        matches = _matching_application_ports(expected, available)
         if len(matches) > 1:
             names = ", ".join(port.device for port in matches)
             raise TargetResetError(
-                f"application hardware serial {serial_number!r} reappeared ambiguously: {names}"
+                "application hardware serial "
+                + f"{expected.serial_number!r} reappeared ambiguously: {names}"
             )
         if len(matches) == 1:
             return (
-                select_application_port(serial_number=serial_number, ports=available),
+                select_application_port(
+                    serial_number=expected.serial_number,
+                    ports=available,
+                ),
                 monotonic() - started,
             )
         sleep(poll_interval_seconds)
     raise TargetResetError(
-        f"application USB identity {APPLICATION_USB_VID:04X}:{APPLICATION_USB_PID:04X} "
-        + f"serial={serial_number} did not reappear within {timeout_seconds:g} seconds"
+        f"application USB identity {expected.vid!r}:{expected.pid!r} "
+        + f"serial={expected.serial_number} did not reappear within {timeout_seconds:g} seconds"
     )
 
 
@@ -208,7 +226,7 @@ def reset_target_and_rediscover(
         driver.reset_and_halt()
         halted = True
         disappearance_seconds = _wait_for_disappearance(
-            before.serial_number,
+            before,
             ports=ports,
             timeout_seconds=disappearance_timeout_seconds,
             poll_interval_seconds=poll_interval_seconds,
@@ -236,7 +254,7 @@ def reset_target_and_rediscover(
         raise TargetResetError("; ".join(details)) from main_error
 
     after, reappearance_seconds = _wait_for_reappearance(
-        before.serial_number,
+        before,
         ports=ports,
         timeout_seconds=reappearance_timeout_seconds,
         poll_interval_seconds=poll_interval_seconds,

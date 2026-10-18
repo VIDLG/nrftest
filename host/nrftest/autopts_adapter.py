@@ -14,9 +14,12 @@ from typing import Protocol, cast, final
 from serial.tools import list_ports
 
 from host.nrftest.interprocess_lock import InterprocessFileLock, InterprocessLockError
+from host.nrftest.resource_lease import DeviceLease, ResourceLeaseError, resource_from_usb
 
 APPLICATION_USB_VID = 0x2FE3
 APPLICATION_USB_PID = 0x0004
+JLINK_OB_USB_VID = 0x1366
+JLINK_OB_USB_PID = 0x1061
 CONTROLLER_INDEX = 0
 UUID128_ALL_AD_TYPE = 0x07
 
@@ -108,6 +111,8 @@ class AutoPtsBtp(Protocol):
 
     def core_unreg_svc_gatt(self) -> None: ...
 
+    def blehub_read_image_attestation(self, timeout: float = 20.0) -> object: ...
+
     def gap_read_controller_info(self) -> None: ...
 
     def gap_set_powered_on(self) -> None: ...
@@ -141,6 +146,8 @@ class AutoPtsBtp(Protocol):
     def gatts_add_desc(self, hdl: int, perm: int, uuid: str) -> None: ...
 
     def gatts_start_server(self) -> None: ...
+
+    def gatts_reset_server(self) -> None: ...
 
     def gatts_get_attrs(
         self,
@@ -271,9 +278,33 @@ def autopts_tty_file(port: str, *, platform: str = sys.platform) -> str:
     return f"/dev/ttyS{int(number) - 1}"
 
 
+def _transport_name(port: SerialPort) -> str | None:
+    if port.vid == APPLICATION_USB_VID and port.pid == APPLICATION_USB_PID:
+        return "pca10059"
+    if port.vid == JLINK_OB_USB_VID and port.pid == JLINK_OB_USB_PID:
+        return "nrf52840dk"
+    return None
+
+
+def _transport_identity_text() -> str:
+    return (
+        f"PCA10059 {APPLICATION_USB_VID:04X}:{APPLICATION_USB_PID:04X} or "
+        + f"nRF52840 DK J-Link OB {JLINK_OB_USB_VID:04X}:{JLINK_OB_USB_PID:04X}"
+    )
+
+
 def iut_arguments(port: str, *, platform: str = sys.platform) -> SimpleNamespace:
+    selected = next(
+        (
+            candidate
+            for candidate in list_ports.comports()
+            if candidate.device.casefold() == port.casefold()
+        ),
+        None,
+    )
+    target_name = _transport_name(selected) if selected is not None else None
     return SimpleNamespace(
-        iut_target_name="nrftest-pca10059",
+        iut_target_name=f"nrftest-{target_name or 'unknown'}",
         iut_mode="tty",
         pylink_reset=False,
         device_core=None,
@@ -331,11 +362,7 @@ def select_application_port(
     ports: Iterable[SerialPort] | None = None,
 ) -> SerialIdentity:
     available = list(list_ports.comports() if ports is None else ports)
-    application_ports = [
-        port
-        for port in available
-        if port.vid == APPLICATION_USB_VID and port.pid == APPLICATION_USB_PID
-    ]
+    application_ports = [port for port in available if _transport_name(port) is not None]
 
     if port_name is not None:
         named = [port for port in available if port.device.casefold() == port_name.casefold()]
@@ -346,10 +373,10 @@ def select_application_port(
             )
         selected = named[0]
         if selected not in application_ports:
-            application_identity = f"{APPLICATION_USB_VID:04X}:{APPLICATION_USB_PID:04X}"
             raise AutoPtsAdapterError(
-                f"explicit port {port_name!r} is not the nrftest application identity "
-                + application_identity
+                f"explicit port {port_name!r} is not the nrftest application identity or a "
+                + "supported DK transport; expected "
+                + _transport_identity_text()
             )
         if serial_number is not None and selected.serial_number != serial_number:
             raise AutoPtsAdapterError(
@@ -370,10 +397,9 @@ def select_application_port(
             or "<none>"
         )
         selector = f" with serial {serial_number!r}" if serial_number is not None else ""
-        application_identity = f"{APPLICATION_USB_VID:04X}:{APPLICATION_USB_PID:04X}"
         raise AutoPtsAdapterError(
             "nrftest application port selection is ambiguous or empty"
-            + f"{selector}; matching {application_identity} ports: {identities}"
+            + f"{selector}; matching {_transport_identity_text()} ports: {identities}"
         )
     return _serial_identity(candidates[0])
 
@@ -468,6 +494,7 @@ class AutoPtsSession:
         log_dir: Path,
         socat_path: Path,
         platform: str = sys.platform,
+        lease: DeviceLease | None = None,
     ) -> None:
         self._loaded = loaded
         self._identity = identity
@@ -484,6 +511,30 @@ class AutoPtsSession:
         self._host_session_lock = InterprocessFileLock()
         self._owns_host_session = False
         self._owns_process_session = False
+        self._device_lease = lease
+        self._owns_device_lease = False
+
+    def _acquire_device_lease(self) -> None:
+        try:
+            kind, serial = resource_from_usb(
+                self._identity.vid, self._identity.pid, self._identity.serial_number
+            )
+            if self._device_lease is None:
+                lease = DeviceLease(kind, serial, purpose="AutoPTS BTP session")
+                lease.acquire()
+                self._device_lease = lease
+                self._owns_device_lease = True
+            else:
+                self._device_lease.require(kind, serial)
+        except ResourceLeaseError as error:
+            raise AutoPtsAdapterError(str(error)) from error
+
+    def _release_device_lease(self) -> None:
+        if self._owns_device_lease:
+            self._owns_device_lease = False
+            assert self._device_lease is not None
+            self._device_lease.release()
+            self._device_lease = None
 
     @property
     def cleanup_errors(self) -> tuple[str, ...]:
@@ -508,7 +559,9 @@ class AutoPtsSession:
     ) -> CapabilitySnapshot:
         if self._controller is not None:
             raise AutoPtsAdapterError("AutoPTS session has already been started")
+        self._acquire_device_lease()
         if not _PROCESS_SESSION_LOCK.acquire(blocking=False):
+            self._release_device_lease()
             raise AutoPtsAdapterError(
                 "another AutoPTS session already owns the process-global client"
             )
@@ -518,6 +571,7 @@ class AutoPtsSession:
         except InterprocessLockError as error:
             self._owns_process_session = False
             _PROCESS_SESSION_LOCK.release()
+            self._release_device_lease()
             raise AutoPtsAdapterError(str(error)) from error
         self._owns_host_session = True
         self._path_was_present = "PATH" in os.environ
@@ -651,6 +705,15 @@ class AutoPtsSession:
             connections=connections,
         )
 
+    def read_blehub_attestation(self) -> dict[str, object]:
+        """Read installed image identity without changing fixture state."""
+        with self._command_lock:
+            attestation = self._loaded.btp.blehub_read_image_attestation()
+        document = attestation.as_document()
+        if not isinstance(document, dict):
+            raise AutoPtsAdapterError("AutoPTS returned a malformed attestation document")
+        return document
+
     def read_controller_info(self) -> GapSnapshot:
         with self._command_lock:
             self._loaded.btp.gap_read_controller_info()
@@ -773,6 +836,10 @@ class AutoPtsSession:
     def gatt_start_server(self) -> None:
         with self._command_lock:
             self._loaded.btp.gatts_start_server()
+
+    def gatt_reset_server(self) -> None:
+        with self._command_lock:
+            self._loaded.btp.gatts_reset_server()
 
     def gatt_get_attributes(
         self,
@@ -923,9 +990,12 @@ class AutoPtsSession:
                 self._owns_host_session = False
                 self._host_session_lock.release()
         finally:
-            if self._owns_process_session:
-                self._owns_process_session = False
-                _PROCESS_SESSION_LOCK.release()
+            try:
+                if self._owns_process_session:
+                    self._owns_process_session = False
+                    _PROCESS_SESSION_LOCK.release()
+            finally:
+                self._release_device_lease()
 
     def _address_type_name(self, address_type: int) -> str:
         if address_type == self._loaded.addr_type.le_public:

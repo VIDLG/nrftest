@@ -20,6 +20,8 @@ from host.nrftest.gatt_profile import (
     GattProfileMapping,
     GattProfileSession,
     ensure_gatt_profile,
+    gatt_profile_service_range,
+    remove_gatt_profile,
 )
 from host.nrftest.passive_disconnect import (
     PassiveDisconnectSession,
@@ -27,6 +29,7 @@ from host.nrftest.passive_disconnect import (
     require_peer_disconnected,
 )
 from host.nrftest.profile import PeripheralProfile
+from host.nrftest.resource_lease import DeviceLease
 from host.nrftest.subscription import (
     CccObservation,
     SubscriptionMode,
@@ -67,6 +70,8 @@ class FixtureSession(
 
     def gap_snapshot(self) -> GapSnapshot: ...
 
+    def read_blehub_attestation(self) -> dict[str, object]: ...
+
     def read_controller_info(self) -> GapSnapshot: ...
 
     def set_powered(self, enabled: bool) -> GapSnapshot: ...
@@ -105,6 +110,7 @@ class FixtureEnvironment:
     reports_root: Path
     port_name: str | None = None
     device_serial: str | None = None
+    lease: DeviceLease | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +155,7 @@ class PeripheralFixture:
             identity=identity,
             log_dir=environment.reports_root / "host-session" / "autopts",
             socat_path=environment.socat_path,
+            lease=environment.lease,
         )
         return cls(session, identity)
 
@@ -159,6 +166,13 @@ class PeripheralFixture:
     @property
     def capabilities(self) -> CapabilitySnapshot | None:
         return self._capabilities
+
+    def read_blehub_attestation(self) -> dict[str, object]:
+        """Read installed image identity through the BTP control plane only."""
+        self._require_open()
+        if self._capabilities is None:
+            self._capabilities = self._session.start(required_services=("CORE",))
+        return self._session.read_blehub_attestation()
 
     @property
     def profile(self) -> PeripheralProfile | None:
@@ -215,6 +229,40 @@ class PeripheralFixture:
         self._profile = profile
         self._mapping = mapping
         return mapping
+
+    def reset_gatt_server(self) -> None:
+        """Reset the dynamic GATT database through the fixture BTP command."""
+        self._require_open()
+        self._ensure_started(local_name=None)
+        self._session.gatt_reset_server()
+        self._profile = None
+        self._mapping = None
+        self._connection = None
+        self._advertising = False
+
+    def profile_present(self, profile: PeripheralProfile) -> bool:
+        """Return whether a dynamic service UUID is currently present, without provisioning."""
+        self._ensure_started(local_name=profile.local_name)
+        return gatt_profile_service_range(self._session, profile) is not None
+
+    def remove_loaded_profile(self) -> tuple[int, ...]:
+        """Remove the currently mapped dynamic profile service from the target."""
+        profile, mapping = self._require_profile()
+        if self._advertising:
+            self.stop_advertising()
+        capabilities = self._ensure_started(local_name=profile.local_name)
+        command_mask = capabilities.supported_command_masks.get("GATT")
+        if command_mask is None:
+            raise FixtureError("BTP GATT service did not report a supported-command mask")
+        removal = remove_gatt_profile(
+            self._session,
+            profile,
+            mapping,
+            command_mask=command_mask,
+        )
+        self._profile = None
+        self._mapping = None
+        return removal.removed_attribute_handles
 
     def start_advertising(self) -> GapSnapshot:
         profile, _ = self._require_profile()

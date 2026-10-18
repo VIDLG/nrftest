@@ -1,0 +1,528 @@
+"""Hardware-free snapshot integrity and borrowed physical ownership regressions."""
+
+import hashlib
+import json
+import os
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from host.nrftest import resource_lease
+from host.nrftest.resource_lease import DeviceLease
+from host.nrftest.target_reset import TargetResetError
+from tests.unit.test_firmware_image import multifunction_document
+from tools import flash_dk_firmware as flash
+from tools.build_firmware import NRF52840DK_TARGET
+from tools.config import ResolvedValue
+
+
+@dataclass
+class SnapshotCase:
+    settings: dict[str, ResolvedValue]
+    hex_path: Path
+    manifest_path: Path
+    hex_bytes: bytes
+    digest: str
+
+
+@pytest.fixture
+def snapshot_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SnapshotCase:
+    monkeypatch.setattr(resource_lease, "RESOURCE_LOCK_ROOT", tmp_path / "leases")
+
+    def forbidden_programmer(*args: object, **kwargs: object) -> None:
+        pytest.fail("unit tests must never construct a hardware programmer")
+
+    monkeypatch.setattr(flash, "PyLinkFirmwareProgrammer", forbidden_programmer)
+    build_dir = tmp_path / "build"
+    build_root = build_dir / NRF52840DK_TARGET.output_directory
+    hex_path = build_root / "zephyr" / "zephyr.hex"
+    hex_path.parent.mkdir(parents=True)
+    hex_bytes = b"mock HEX bytes; never sent to hardware\n"
+    hex_path.write_bytes(hex_bytes)
+    digest = hashlib.sha256(hex_bytes).hexdigest()
+    manifest_path = build_root / "nrftest-build-manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "target": NRF52840DK_TARGET.name,
+                "board": NRF52840DK_TARGET.board,
+                "artifacts": [{"path": "zephyr/zephyr.hex", "sha256": digest}],
+                "attestation": {"installed_identity": {"image_id": "original"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return SnapshotCase(
+        settings={
+            "build_dir": ResolvedValue(str(build_dir), "test"),
+            "reports_dir": ResolvedValue(str(tmp_path / "reports"), "test"),
+            "debugger_serial": ResolvedValue("000123", "test"),
+            "jlink_library": ResolvedValue(str(tmp_path / "mock-library"), "test"),
+        },
+        hex_path=hex_path,
+        manifest_path=manifest_path,
+        hex_bytes=hex_bytes,
+        digest=digest,
+    )
+
+
+def test_snapshot_owns_readonly_bytes_and_defensive_manifest(snapshot_case: SnapshotCase) -> None:
+    case = snapshot_case
+    manifest_bytes = case.manifest_path.read_bytes()
+    with flash.snapshot_dk_firmware(case.settings, case.digest) as snapshot:
+        assert snapshot.hex_path != case.hex_path
+        assert snapshot.manifest_path != case.manifest_path
+        assert snapshot.hex_path.read_bytes() == case.hex_bytes
+        assert snapshot.manifest_sha256 == hashlib.sha256(manifest_bytes).hexdigest()
+        assert snapshot.manifest_path.read_bytes() == manifest_bytes
+        if os.name != "nt":
+            assert stat.S_IMODE(snapshot.hex_path.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(snapshot.hex_path.stat().st_mode) == 0o400
+            assert stat.S_IMODE(snapshot.manifest_path.stat().st_mode) == 0o400
+        manifest = snapshot.manifest
+        manifest["attestation"]["installed_identity"]["image_id"] = "mutated"
+        manifest["artifacts"][0]["sha256"] = "ff" * 32
+        assert snapshot.manifest["attestation"]["installed_identity"]["image_id"] == "original"
+        case.hex_path.unlink()
+        case.manifest_path.unlink()
+        snapshot.verify(case.digest)
+    assert not snapshot.hex_path.parent.exists()
+    with pytest.raises(flash.DkFlashError, match="unable to read artifact"):
+        snapshot.verify(case.digest)
+
+
+def test_multifunction_manifest_is_selected_and_snapshotted_without_hardware(
+    snapshot_case: SnapshotCase,
+) -> None:
+    case = _write_image(snapshot_case, "multi-rf-v1-b")
+    manifest = json.loads(case.manifest_path.read_bytes())
+    manifest["image_request"] = multifunction_document()
+    manifest["attestation"]["installed_identity"]["capabilities"] = multifunction_document()[
+        "capabilities"
+    ]
+    manifest["zephyr"] = {"source_audit": {"dirty": True, "evidence": "development-local-changes"}}
+    case.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with flash.snapshot_dk_firmware(
+        {**case.settings, "build_dir": ResolvedValue(None, "unset")},
+        case.digest,
+        manifest_path=case.manifest_path,
+    ) as snapshot:
+        snapshot.verify(case.digest)
+        assert snapshot.manifest["image_request"]["fixture_role"] == "multifunction-rf"
+        assert (
+            snapshot.manifest["attestation"]["installed_identity"]["capabilities"]
+            == multifunction_document()["capabilities"]
+        )
+        assert snapshot.manifest["zephyr"]["source_audit"]["dirty"] is True
+
+
+def test_snapshot_cleanup_on_consumer_error(snapshot_case: SnapshotCase) -> None:
+    case = snapshot_case
+    with (
+        pytest.raises(RuntimeError, match="consumer failed"),
+        flash.snapshot_dk_firmware(case.settings, case.digest) as snapshot,
+    ):
+        raise RuntimeError("consumer failed")
+    assert not snapshot.hex_path.parent.exists()
+
+
+@pytest.mark.parametrize("artifact", ["hex", "manifest"])
+def test_private_snapshot_tampering_is_rejected(snapshot_case: SnapshotCase, artifact: str) -> None:
+    case = snapshot_case
+    with flash.snapshot_dk_firmware(case.settings, case.digest) as snapshot:
+        path = snapshot.hex_path if artifact == "hex" else snapshot.manifest_path
+        path.chmod(0o600)
+        path.write_bytes(b"changed")
+        with pytest.raises(flash.DkFlashError, match="bytes changed|HEX changed"):
+            snapshot.verify(case.digest)
+        with pytest.raises(flash.DkFlashError, match="bytes changed|HEX changed"):
+            flash.flash_dk_firmware(case.settings, case.digest, snapshot=snapshot)
+    with DeviceLease("jlink", "123", purpose="after-rejection"):
+        pass
+
+
+@pytest.mark.parametrize("artifact", ["hex", "manifest"])
+def test_linked_source_artifact_is_rejected(snapshot_case: SnapshotCase, artifact: str) -> None:
+    case = snapshot_case
+    path = case.hex_path if artifact == "hex" else case.manifest_path
+    target = path.with_suffix(".source")
+    path.rename(target)
+    path.symlink_to(target)
+    with (
+        pytest.raises(flash.DkFlashError, match="not a regular file"),
+        flash.snapshot_dk_firmware(case.settings, case.digest),
+    ):
+        pytest.fail("linked artifact accepted")
+
+
+@pytest.mark.parametrize("directory", ["build", "zephyr"])
+def test_linked_build_directory_is_rejected(snapshot_case: SnapshotCase, directory: str) -> None:
+    case = snapshot_case
+    path = case.manifest_path.parent if directory == "build" else case.hex_path.parent
+    target = path.with_name(path.name + "-source")
+    path.rename(target)
+    path.symlink_to(target, target_is_directory=True)
+    with (
+        pytest.raises(flash.DkFlashError, match="directories must not be symlinks"),
+        flash.snapshot_dk_firmware(case.settings, case.digest),
+    ):
+        pytest.fail("linked directory accepted")
+
+
+@pytest.mark.parametrize("replacement_kind", ["file", "symlink", "fifo"])
+def test_replacement_at_open_is_rejected_without_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement_kind: str
+) -> None:
+    if replacement_kind == "fifo" and not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO regression requires POSIX")
+    path = tmp_path / "artifact"
+    path.write_bytes(b"original")
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"replacement")
+    open_file = os.open
+
+    def replace_then_open(selected, flags, *args, **kwargs):
+        assert Path(selected) == path
+        path.unlink()
+        if replacement_kind == "file":
+            replacement.rename(path)
+        elif replacement_kind == "symlink":
+            path.symlink_to(replacement)
+            if hasattr(os, "O_NOFOLLOW"):
+                assert flags & os.O_NOFOLLOW
+        else:
+            assert flags & os.O_NONBLOCK
+            os.mkfifo(path)
+        return open_file(selected, flags, *args, **kwargs)
+
+    monkeypatch.setattr(flash.os, "open", replace_then_open)
+    with pytest.raises(flash.DkFlashError, match="changed during snapshot|unable to read artifact"):
+        flash._read_stable_bytes(path)
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_change_after_read_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: bool
+) -> None:
+    path = tmp_path / "artifact"
+    path.write_bytes(b"original")
+    fstat = os.fstat
+    calls = 0
+
+    def change_before_finished_stat(descriptor):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if replacement:
+                target = path.with_suffix(".replacement")
+                target.write_bytes(b"original")
+                target.replace(path)
+            else:
+                path.write_bytes(b"changed during read")
+        return fstat(descriptor)
+
+    monkeypatch.setattr(flash.os, "fstat", change_before_finished_stat)
+    with pytest.raises(flash.DkFlashError, match="changed during snapshot"):
+        flash._read_stable_bytes(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("schema_version", True, "schema_version"),
+        ("target", "other", "not for target"),
+        ("board", "other", "not for target"),
+        ("artifacts", [], "exactly one"),
+        ("artifacts", [{"path": "zephyr/zephyr.hex", "sha256": "bad"}], "canonical"),
+        ("artifacts", [{"path": "./zephyr/zephyr.hex", "sha256": "ab" * 32}], "exactly one"),
+        ("artifacts", [{"path": "other/zephyr.hex", "sha256": "ab" * 32}], "exactly one"),
+        (
+            "artifacts",
+            [{"path": "zephyr/zephyr.hex", "sha256": "ab" * 32}] * 2,
+            "exactly one",
+        ),
+    ],
+)
+def test_invalid_manifest_rejects_before_hardware(
+    snapshot_case: SnapshotCase, field: str, value: object, message: str
+) -> None:
+    case = snapshot_case
+    manifest = json.loads(case.manifest_path.read_bytes())
+    manifest[field] = value
+    case.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(flash.DkFlashError, match=message):
+        flash.flash_dk_firmware(case.settings, case.digest)
+    with DeviceLease("jlink", "123", purpose="after-invalid-manifest"):
+        pass
+
+
+@pytest.mark.parametrize("borrowed_state", ["inactive", "released", "wrong-device"])
+def test_invalid_borrowed_lease_rejects_before_snapshot_or_hardware(
+    snapshot_case: SnapshotCase, monkeypatch: pytest.MonkeyPatch, borrowed_state: str
+) -> None:
+    case = snapshot_case
+    lease = DeviceLease(
+        "jlink", "124" if borrowed_state == "wrong-device" else "123", purpose="borrowed"
+    )
+    if borrowed_state != "inactive":
+        lease.acquire()
+    if borrowed_state == "released":
+        lease.release()
+
+    def forbidden_snapshot(*args, **kwargs):
+        pytest.fail("invalid borrowed lease must reject before snapshot")
+
+    monkeypatch.setattr(flash, "snapshot_dk_firmware", forbidden_snapshot)
+    try:
+        with pytest.raises(flash.DkFlashError, match="borrowed lease is not active"):
+            flash.flash_dk_firmware(case.settings, case.digest, lease=lease)
+        assert lease.active == (borrowed_state == "wrong-device")
+    finally:
+        lease.release()
+
+
+@pytest.mark.parametrize("failure_stage", [None, "open", "snapshot", "flash"])
+def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
+    snapshot_case: SnapshotCase,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str | None,
+) -> None:
+    case = snapshot_case
+    events: list[str] = []
+
+    class Programmer:
+        def __init__(self, library_path: Path, debugger_serial: int) -> None:
+            assert debugger_serial == 123
+
+        def open(self) -> None:
+            lease.require("jlink", "000123")
+            events.append("open")
+            case.hex_path.write_bytes(b"concurrent rebuild")
+            case.manifest_path.write_text("{}", encoding="utf-8")
+            if failure_stage == "open":
+                raise TargetResetError("injected open failure")
+            if failure_stage == "snapshot":
+                snapshot.hex_path.chmod(0o600)
+                snapshot.hex_path.write_bytes(b"private bytes changed during programmer open")
+
+        def flash_hex(self, path: Path, address: int) -> int:
+            lease.require("jlink", "123")
+            events.append("flash")
+            assert path == snapshot.hex_path
+            assert path.read_bytes() == case.hex_bytes
+            assert address == NRF52840DK_TARGET.application_start
+            if failure_stage == "flash":
+                raise TargetResetError("injected flash failure")
+            return len(case.hex_bytes)
+
+        def close(self) -> None:
+            lease.require("jlink", "123")
+            events.append("close")
+
+    monkeypatch.setattr(flash, "PyLinkFirmwareProgrammer", Programmer)
+    with DeviceLease("jlink", "00123", purpose="owner") as lease:
+        with flash.snapshot_dk_firmware(case.settings, case.digest) as snapshot:
+            if failure_stage is None:
+                flash.flash_dk_firmware(case.settings, case.digest, lease=lease, snapshot=snapshot)
+            else:
+                with pytest.raises(flash.DkFlashError, match="firmware flash failed"):
+                    flash.flash_dk_firmware(
+                        case.settings, case.digest, lease=lease, snapshot=snapshot
+                    )
+            lease.require("jlink", "123")
+            assert snapshot.hex_path.exists()
+        assert not snapshot.hex_path.parent.exists()
+    assert events == (
+        ["open", "close"] if failure_stage in {"open", "snapshot"} else ["open", "flash", "close"]
+    )
+    report_paths = list(
+        (Path(str(case.settings["reports_dir"].value)) / "firmware-flash-dk").glob("*.json")
+    )
+    assert len(report_paths) == 1
+    report = json.loads(report_paths[0].read_bytes())
+    assert report["hex"]["sha256"] == case.digest
+    assert report["outcome"] == (
+        "command-succeeded" if failure_stage is None else "environment-failure"
+    )
+
+
+def test_borrowed_snapshot_must_match_build_and_confirmation(snapshot_case: SnapshotCase) -> None:
+    case = snapshot_case
+    with flash.snapshot_dk_firmware(case.settings, case.digest) as snapshot:
+        with pytest.raises(flash.DkFlashError, match="HEX confirmation mismatch"):
+            flash.flash_dk_firmware(case.settings, "ff" * 32, snapshot=snapshot)
+        other_settings = {
+            **case.settings,
+            "build_dir": ResolvedValue(str(case.hex_path.parent / "other-build"), "test"),
+        }
+        with pytest.raises(flash.DkFlashError, match="not for the configured build"):
+            flash.flash_dk_firmware(other_settings, case.digest, snapshot=snapshot)
+
+
+def _write_image(case: SnapshotCase, image_id: str, *, same_hex: bool = False) -> SnapshotCase:
+    build_dir = Path(str(case.settings["build_dir"].value))
+    root = build_dir / "images" / image_id
+    hex_path = root / "zephyr" / "zephyr.hex"
+    hex_path.parent.mkdir(parents=True)
+    hex_bytes = case.hex_bytes if same_hex else case.hex_bytes + image_id.encode("utf-8")
+    hex_path.write_bytes(hex_bytes)
+    digest = hashlib.sha256(hex_bytes).hexdigest()
+    manifest = json.loads(case.manifest_path.read_bytes())
+    manifest["artifacts"][0]["sha256"] = digest
+    manifest["attestation"]["installed_identity"]["image_id"] = image_id
+    manifest_path = root / "nrftest-build-manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return SnapshotCase(case.settings, hex_path, manifest_path, hex_bytes, digest)
+
+
+@pytest.mark.parametrize("image_id", ["image-a", "image-b"])
+@pytest.mark.parametrize("borrow_snapshot", [False, True])
+def test_explicit_image_selection_flashes_only_selected_private_bytes(
+    snapshot_case: SnapshotCase,
+    monkeypatch: pytest.MonkeyPatch,
+    image_id: str,
+    borrow_snapshot: bool,
+) -> None:
+    images = {name: _write_image(snapshot_case, name) for name in ("image-a", "image-b")}
+    case = images[image_id]
+    # Explicit selection does not consult the configured legacy output at all.
+    settings = {**case.settings, "build_dir": ResolvedValue(None, "test")}
+    events: list[str] = []
+
+    class Programmer:
+        def __init__(self, library_path: Path, debugger_serial: int) -> None:
+            assert debugger_serial == 123
+
+        def open(self) -> None:
+            lease.require("jlink", "123")
+            events.append("open")
+            case.hex_path.write_bytes(b"concurrent selected-image rebuild")
+            case.manifest_path.write_text("{}", encoding="utf-8")
+            snapshot_case.hex_path.write_bytes(b"concurrent legacy rebuild")
+
+        def flash_hex(self, path: Path, address: int) -> int:
+            lease.require("jlink", "123")
+            events.append("flash")
+            assert path != case.hex_path
+            assert path.read_bytes() == case.hex_bytes
+            assert address == NRF52840DK_TARGET.application_start
+            return len(case.hex_bytes)
+
+        def close(self) -> None:
+            lease.require("jlink", "123")
+            events.append("close")
+
+    monkeypatch.setattr(flash, "PyLinkFirmwareProgrammer", Programmer)
+    with (
+        DeviceLease("jlink", "123", purpose="explicit-image") as lease,
+        flash.snapshot_dk_firmware(
+            settings, case.digest, manifest_path=case.manifest_path
+        ) as snapshot,
+    ):
+        assert snapshot.original_manifest_path == case.manifest_path
+        assert snapshot.original_hex_path == case.hex_path
+        assert snapshot.manifest["attestation"]["installed_identity"]["image_id"] == image_id
+        flash.flash_dk_firmware(
+            settings,
+            case.digest,
+            lease=lease,
+            snapshot=snapshot if borrow_snapshot else None,
+            manifest_path=case.manifest_path,
+        )
+        lease.require("jlink", "123")
+        snapshot.verify(case.digest)
+    assert events == ["open", "flash", "close"]
+    reports = Path(str(case.settings["reports_dir"].value)) / "firmware-flash-dk"
+    report = json.loads(next(reports.glob("*.json")).read_bytes())
+    assert report["manifest"]["path"] == str(case.manifest_path)
+    assert report["hex"] == {"path": str(case.hex_path), "sha256": case.digest}
+
+
+@pytest.mark.parametrize("missing_artifact", ["manifest", "hex"])
+def test_missing_selected_artifact_never_falls_back_to_legacy_or_another_hex(
+    snapshot_case: SnapshotCase, missing_artifact: str
+) -> None:
+    case = _write_image(snapshot_case, "selected", same_hex=True)
+    (case.manifest_path if missing_artifact == "manifest" else case.hex_path).unlink()
+    case.hex_path.with_name("other.hex").write_bytes(case.hex_bytes)
+    with (
+        pytest.raises(flash.DkFlashError, match="unable to read artifact"),
+        flash.snapshot_dk_firmware(case.settings, case.digest, manifest_path=case.manifest_path),
+    ):
+        pytest.fail("missing selected artifact accepted")
+    with pytest.raises(flash.DkFlashError, match="unable to read artifact"):
+        flash.flash_dk_firmware(case.settings, case.digest, manifest_path=case.manifest_path)
+
+
+@pytest.mark.parametrize("borrow_from", ["legacy", "image-a", "image-b"])
+def test_cross_image_borrow_is_rejected_before_programmer_construction(
+    snapshot_case: SnapshotCase, borrow_from: str
+) -> None:
+    images = {
+        name: _write_image(snapshot_case, name, same_hex=True) for name in ("image-a", "image-b")
+    }
+    source = snapshot_case if borrow_from == "legacy" else images[borrow_from]
+    selected = images["image-a" if borrow_from == "image-b" else "image-b"]
+    # Equal hashes must not authorize a snapshot of a different selected path.
+    with flash.snapshot_dk_firmware(
+        source.settings, source.digest, manifest_path=source.manifest_path
+    ) as snapshot:
+        with pytest.raises(flash.DkFlashError, match="selected manifest"):
+            flash.flash_dk_firmware(
+                source.settings,
+                source.digest,
+                snapshot=snapshot,
+                manifest_path=selected.manifest_path,
+            )
+        if borrow_from != "legacy":
+            with pytest.raises(flash.DkFlashError, match="configured build"):
+                flash.flash_dk_firmware(source.settings, source.digest, snapshot=snapshot)
+
+
+@pytest.mark.parametrize("directory", ["image", "images", "build", "zephyr"])
+def test_explicit_selection_rejects_linked_directory_ancestors(
+    snapshot_case: SnapshotCase, directory: str
+) -> None:
+    case = _write_image(snapshot_case, "selected")
+    paths = {
+        "image": case.manifest_path.parent,
+        "images": case.manifest_path.parent.parent,
+        "build": case.manifest_path.parent.parent.parent,
+        "zephyr": case.hex_path.parent,
+    }
+    path = paths[directory]
+    target = path.with_name(path.name + "-source")
+    path.rename(target)
+    path.symlink_to(target, target_is_directory=True)
+    with pytest.raises(flash.DkFlashError, match="directories must not be symlinks"):
+        flash.flash_dk_firmware(case.settings, case.digest, manifest_path=case.manifest_path)
+
+
+def test_flash_cli_requires_and_forwards_explicit_manifest(
+    snapshot_case: SnapshotCase, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = snapshot_case
+    with pytest.raises(SystemExit) as error:
+        flash._parser().parse_args(["--confirm-sha256", case.digest])
+    assert error.value.code == 2
+    assert "--manifest" in capsys.readouterr().err
+    selected = _write_image(case, "selected")
+    calls: list[Path] = []
+
+    def capture(settings, confirmed_sha256, *, manifest_path):
+        assert settings is case.settings
+        assert confirmed_sha256 == selected.digest
+        calls.append(manifest_path)
+
+    monkeypatch.setattr(flash, "flash_dk_firmware", capture)
+    monkeypatch.setattr(flash, "resolve_current_settings", lambda **kwargs: case.settings)
+    monkeypatch.setattr(
+        flash.sys,
+        "argv",
+        ["flash", "--confirm-sha256", selected.digest, "--manifest", str(selected.manifest_path)],
+    )
+    assert flash.main() == 0
+    assert calls == [selected.manifest_path]

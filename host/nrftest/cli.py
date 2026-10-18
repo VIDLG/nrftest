@@ -21,6 +21,7 @@ from host.nrftest.fixture import (
 )
 from host.nrftest.gatt_profile import GattProfileError, GattProfileMapping
 from host.nrftest.profile import PeripheralProfile, ProfileError, profile_source_sha256
+from host.nrftest.resource_lease import DeviceLease
 from host.nrftest.telemetry import TelemetryError, write_json_report
 from tools.config import ConfigError, ResolvedValue, resolve_current_settings
 from tools.setup_host_tools import (
@@ -29,7 +30,12 @@ from tools.setup_host_tools import (
     managed_socat_path,
     verify_socat,
 )
-from tools.setup_upstream import SetupError, load_upstream_pins, verify_upstream
+from tools.setup_upstream import (
+    SetupError,
+    _validate_autopts_repository,
+    load_upstream_pins,
+    verify_upstream,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROFILE = PROJECT_ROOT / "profiles" / "blehub-nrf-basic-v1.json"
@@ -75,6 +81,124 @@ def _doctor_document(snapshot: DoctorSnapshot) -> dict[str, object]:
         "capabilities": _capability_document(snapshot.capabilities),
         "controller": asdict(snapshot.controller),
     }
+
+
+def remove_dynamic_profile(
+    settings: dict[str, ResolvedValue],
+    *,
+    profile_path: Path = DEFAULT_PROFILE,
+    port_name: str | None = None,
+) -> None:
+    """Remove only matching dynamic service instances; never provision a profile."""
+    upstream = load_upstream_pins()
+    verify_upstream(upstream, settings)
+    socat_pin = load_socat_pin()
+    verify_socat(socat_pin, settings)
+    profile = PeripheralProfile.load(profile_path)
+    environment = FixtureEnvironment(
+        autopts_root=_required_path(settings, "autopts_root"),
+        socat_path=managed_socat_path(socat_pin, settings),
+        reports_root=_required_path(settings, "reports_dir"),
+        port_name=port_name or settings["device_port"].value,
+        device_serial=settings["device_serial"].value,
+    )
+    fixture: PeripheralFixture | None = None
+    removed = 0
+    try:
+        fixture = PeripheralFixture.open(environment)
+        while fixture.profile_present(profile):
+            fixture.load_profile(profile)
+            handles = fixture.remove_loaded_profile()
+            removed += 1
+            print(f"NRFTEST_HOST_PROFILE_REMOVED instance={removed} attributes={len(handles)}")
+            if removed >= 16:
+                raise HostCliError("refusing to remove more than 16 matching dynamic services")
+    finally:
+        if fixture is not None:
+            fixture.close()
+    print(f"NRFTEST_HOST_PROFILE_CLEAN outcome=passed removed_instances={removed}")
+
+
+def run_attestation(
+    settings: dict[str, ResolvedValue],
+    *,
+    output_path: Path,
+    port_name: str | None = None,
+    lease: DeviceLease | None = None,
+) -> Path:
+    """Read installed identity using locked protocol sources, not local firmware build inputs."""
+    started_at = datetime.now(UTC)
+    upstream = load_upstream_pins()
+    _validate_autopts_repository(upstream.autopts, _required_path(settings, "autopts_root"))
+    socat_pin = load_socat_pin()
+    verify_socat(socat_pin, settings)
+    reports_root = _required_path(settings, "reports_dir")
+    environment = FixtureEnvironment(
+        autopts_root=_required_path(settings, "autopts_root"),
+        socat_path=managed_socat_path(socat_pin, settings),
+        reports_root=reports_root,
+        port_name=port_name or settings["device_port"].value,
+        device_serial=settings["device_serial"].value,
+        lease=lease,
+    )
+
+    fixture: PeripheralFixture | None = None
+    attestation: dict[str, object] | None = None
+    main_error: Exception | None = None
+    try:
+        fixture = PeripheralFixture.open(environment)
+        attestation = fixture.read_blehub_attestation()
+        if output_path.exists() or output_path.is_symlink():
+            raise HostCliError(f"attestation output already exists or is linked: {output_path}")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(attestation, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    except Exception as error:
+        main_error = error
+    finally:
+        if fixture is not None:
+            fixture.close()
+
+    cleanup_errors = list(fixture.cleanup_errors) if fixture is not None else []
+    cleanup_classification = (
+        fixture.cleanup_classification if fixture is not None else "not-started"
+    )
+    outcome = "pass"
+    detail = None
+    if main_error is not None or cleanup_classification == "unexpected":
+        outcome = "failure"
+        details: list[str] = []
+        if main_error is not None:
+            details.append(f"{type(main_error).__name__}: {main_error}")
+        details.extend(cleanup_errors)
+        detail = "; ".join(details)
+
+    document: dict[str, object] = {
+        "schema_version": 1,
+        "started_at_utc": started_at.isoformat(),
+        "finished_at_utc": datetime.now(UTC).isoformat(),
+        "outcome": outcome,
+        "detail": detail,
+        "operation": "read-only-installed-image-attestation",
+        "output": str(output_path),
+        "attestation": attestation,
+        "cleanup_errors": cleanup_errors,
+        "cleanup_classification": cleanup_classification,
+        "upstream": {
+            "validation_scope": "autopts-protocol-source-only",
+            "autopts_repository": upstream.autopts.repository,
+            "autopts_revision": upstream.autopts.commit,
+        },
+    }
+    report = write_json_report(reports_root, "fixture-attestation", document)
+    if outcome != "pass":
+        raise HostCliError(
+            f"fixture attestation failed: {detail}; report: {report}"
+        ) from main_error
+
+    print(json.dumps({"attestation": str(output_path), "report": str(report)}, sort_keys=True))
+    return report
 
 
 def run_doctor(
@@ -190,11 +314,26 @@ class HostArguments(argparse.Namespace):
     config: str | None = None
     port: str | None = None
     profile: Path = DEFAULT_PROFILE
+    output: Path | None = None
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Control the nrftest Peripheral fixture")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    clean = subparsers.add_parser(
+        "clean-profile",
+        help="remove matching dynamic Profile services without provisioning",
+    )
+    _ = clean.add_argument("--config", help="path to the machine-local TOML configuration")
+    _ = clean.add_argument("--port", help="exact application serial port override")
+    _ = clean.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
+    attestation = subparsers.add_parser(
+        "attestation",
+        help="capture installed image identity without flashing or starting RF",
+    )
+    _ = attestation.add_argument("--config", help="path to the machine-local TOML configuration")
+    _ = attestation.add_argument("--port", help="exact application serial port override")
+    _ = attestation.add_argument("--output", type=Path, required=True)
     doctor = subparsers.add_parser(
         "doctor",
         help="verify Host environment, BTP capabilities, and the resident Profile",
@@ -209,6 +348,21 @@ def main() -> int:
     arguments = HostArguments()
     _ = _parser().parse_args(namespace=arguments)
     try:
+        if arguments.command == "clean-profile":
+            remove_dynamic_profile(
+                resolve_current_settings(config_path=arguments.config),
+                profile_path=arguments.profile,
+                port_name=arguments.port,
+            )
+            return 0
+        if arguments.command == "attestation":
+            assert arguments.output is not None
+            _ = run_attestation(
+                resolve_current_settings(config_path=arguments.config),
+                output_path=arguments.output,
+                port_name=arguments.port,
+            )
+            return 0
         if arguments.command == "doctor":
             _ = run_doctor(
                 resolve_current_settings(config_path=arguments.config),
