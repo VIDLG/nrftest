@@ -1,0 +1,11 @@
+/*
+ * nRF52840 DK transport: the J-Link OB exposes the target's UART as a
+ * USB CDC serial port. Keep the BTP byte stream on UART0 and do not enable
+ * console/log text on the same transport.
+ */
+
+/ {
+	chosen {
+		zephyr,uart-pipe = &uart0;
+	};
+};

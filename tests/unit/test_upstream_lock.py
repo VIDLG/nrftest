@@ -103,3 +103,95 @@ def test_old_completion_marker_is_not_treated_as_ready(
 
     assert commands == [["west", "update"]]
     assert marker.read_text(encoding="utf-8") == f"zephyr={_zephyr_pin().commit}\n"
+
+
+@pytest.mark.parametrize("entry", ["setup", "verify"])
+@pytest.mark.parametrize(
+    "status",
+    [
+        " M tests/bluetooth/tester/Kconfig",
+        "M  tests/bluetooth/tester/src/btp_gatt.c",
+        "MM subsys/bluetooth/host/att.c",
+        "?? tests/bluetooth/tester/read_hold/main.c",
+        "?? tests/bluetooth/tester/read_hold/host_shim.h",
+        "?? tests/bluetooth/tester/read_hold/run.py",
+        "R  old.c -> renamed.c",
+        "!",
+    ],
+)
+def test_setup_and_verify_have_no_dirty_source_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, status: str
+) -> None:
+    from tools.config import ResolvedValue
+
+    root = tmp_path / "workspace/zephyr"
+    (root / ".git").mkdir(parents=True)
+    (root.parent / ".west").mkdir()
+    pins = load_upstream_pins()
+    marker = root.parent / setup_upstream.SOURCES_READY_MARKER
+    marker.write_text(f"zephyr={pins.zephyr.commit}\n", encoding="utf-8")
+    original_marker = marker.read_bytes()
+    writes: list[list[str]] = []
+    calls: list[list[str]] = []
+
+    def capture(command: list[str], *, cwd: Path) -> str:
+        assert cwd == root
+        calls.append(command)
+        if command == ["git", "remote", "get-url", "origin"]:
+            return pins.zephyr.repository
+        if command == ["git", "rev-parse", "HEAD"]:
+            return pins.zephyr.commit
+        assert command == ["git", "status", "--porcelain=v1", "--untracked-files=all"]
+        return status
+
+    monkeypatch.setattr(setup_upstream, "_capture", capture)
+    monkeypatch.setattr(setup_upstream, "_run", lambda command, **kwargs: writes.append(command))
+    monkeypatch.setattr(setup_upstream, "_require_commands", lambda: None)
+    with pytest.raises(setup_upstream.SetupError, match="clean locked checkout"):
+        if entry == "setup":
+            setup_upstream._setup_zephyr_sources(pins.zephyr, root, update=True)
+        else:
+            setup_upstream.verify_upstream(
+                pins,
+                {
+                    "zephyr_root": ResolvedValue(str(root), "test"),
+                    "autopts_root": ResolvedValue(str(tmp_path / "autopts"), "test"),
+                    "zephyr_sdk_root": ResolvedValue(str(tmp_path / "sdk"), "test"),
+                },
+            )
+    assert len(calls) == 3
+    assert writes == []
+    assert marker.read_bytes() == original_marker
+
+
+@pytest.mark.parametrize("name", ["manifest", "zephyr", "hal_nordic"])
+@pytest.mark.parametrize("failure", [None, "dirty", "revision"])
+def test_west_checks_every_project_even_with_manifest_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, failure: str | None
+) -> None:
+    module = tmp_path / "modules/hal/nordic"
+    calls: list[list[str]] = []
+
+    def capture(command: list[str], *, cwd: Path) -> str:
+        calls.append(command)
+        if command[0] == "west":
+            assert cwd == tmp_path
+            return f"{name}|{module}|module-pin"
+        assert cwd == module
+        if command == ["git", "rev-parse", "module-pin^{commit}"]:
+            return "module-commit"
+        if command == ["git", "rev-parse", "HEAD"]:
+            return "wrong-commit" if failure == "revision" else "module-commit"
+        assert command == ["git", "status", "--porcelain=v1", "--untracked-files=all"]
+        return "?? untracked/input.c" if failure == "dirty" else ""
+
+    monkeypatch.setattr(setup_upstream, "_capture", capture)
+    if failure is None:
+        assert setup_upstream._validate_west_modules(tmp_path) == 1
+    else:
+        with pytest.raises(
+            setup_upstream.SetupError,
+            match="local changes" if failure == "dirty" else "revision mismatch",
+        ):
+            setup_upstream._validate_west_modules(tmp_path)
+    assert len(calls) == (3 if failure == "revision" else 4)

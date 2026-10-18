@@ -150,6 +150,15 @@ def _normalized_repository(value: str) -> str:
     return value.rstrip("/").removesuffix(".git").lower()
 
 
+def _require_clean_repository(path: Path, description: str) -> None:
+    dirty = _capture(["git", "status", "--porcelain=v1", "--untracked-files=all"], cwd=path)
+    if dirty:
+        raise SetupError(
+            f"{description} contains local changes; a clean locked checkout is required: "
+            + f"{path}\n{dirty}"
+        )
+
+
 def _validate_repository(path: Path, repository: str, commit: str, name: str) -> None:
     if not (path / ".git").exists():
         raise SetupError(f"{name} destination is not a Git checkout: {path}")
@@ -167,9 +176,7 @@ def _validate_repository(path: Path, repository: str, commit: str, name: str) ->
             + "use a new independent workspace by changing the machine-local configuration; "
             + f"refusing to reset or modify {path}"
         )
-    dirty = _capture(["git", "status", "--porcelain"], cwd=path)
-    if dirty:
-        raise SetupError(f"{name} checkout contains local changes; refusing to modify {path}")
+    _require_clean_repository(path, f"{name} checkout")
 
 
 def _ensure_empty_or_missing(path: Path, description: str) -> None:
@@ -239,6 +246,10 @@ def _setup_zephyr_sources(
         print(f"Zephyr modules already initialized: {workspace_root}")
 
 
+def _validate_autopts_repository(pin: AutoPtsPin, autopts_root: Path) -> None:
+    _validate_repository(autopts_root, pin.repository, pin.commit, "AutoPTS")
+
+
 def _setup_autopts(pin: AutoPtsPin, autopts_root: Path) -> None:
     if not autopts_root.exists():
         autopts_root.parent.mkdir(parents=True, exist_ok=True)
@@ -253,7 +264,7 @@ def _setup_autopts(pin: AutoPtsPin, autopts_root: Path) -> None:
             ]
         )
         _run(["git", "checkout", "--detach", pin.commit], cwd=autopts_root)
-    _validate_repository(autopts_root, pin.repository, pin.commit, "AutoPTS")
+    _validate_autopts_repository(pin, autopts_root)
 
 
 def setup_sources(
@@ -352,9 +363,7 @@ def _validate_west_modules(workspace_root: Path) -> int:
             raise SetupError(
                 f"West project {name} revision mismatch: expected {expected}, found {head}"
             )
-        dirty = _capture(["git", "status", "--porcelain"], cwd=repository_path)
-        if dirty:
-            raise SetupError(f"West project {name} contains local changes: {repository_path}")
+        _require_clean_repository(repository_path, f"West project {name}")
         count += 1
     if count == 0:
         raise SetupError("west list returned no active projects")
@@ -374,7 +383,7 @@ def verify_upstream(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> N
             + f"{pins.zephyr.commit}: {marker}"
         )
     module_count = _validate_west_modules(zephyr_root.parent)
-    _validate_repository(autopts_root, pins.autopts.repository, pins.autopts.commit, "AutoPTS")
+    _validate_autopts_repository(pins.autopts, autopts_root)
     _validate_sdk(sdk_root, pins.zephyr.sdk_version)
     print(f"Pinned upstream sources ({module_count} West projects) and Zephyr ARM SDK verified")
 

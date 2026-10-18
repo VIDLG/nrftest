@@ -16,13 +16,15 @@ class ProfileError(ValueError):
 _ROLE_PROPERTIES: dict[str, frozenset[str]] = {
     "read-write": frozenset({"read", "write", "write_without_response"}),
     "updates": frozenset({"read", "notify", "indicate"}),
+    "indications": frozenset({"read", "indicate"}),
     "read-only": frozenset({"read"}),
     "write-only": frozenset({"write", "write_without_response"}),
 }
 _ALLOWED_PROPERTIES: frozenset[str] = frozenset(
     {"read", "write", "write_without_response", "notify", "indicate"}
 )
-BASIC_GATT_ROLES = frozenset(_ROLE_PROPERTIES)
+BASIC_GATT_ROLES = frozenset({"read-write", "updates", "read-only", "write-only"})
+EXTENDED_GATT_ROLES = frozenset(_ROLE_PROPERTIES)
 
 
 def _require_object(value: object, field: str) -> Mapping[str, object]:
@@ -80,7 +82,7 @@ class CharacteristicSpec:
     @classmethod
     def from_document(cls, document: Mapping[str, object], index: int) -> CharacteristicSpec:
         role = _require_string(document, "role")
-        if role not in BASIC_GATT_ROLES:
+        if role not in EXTENDED_GATT_ROLES:
             raise ProfileError(f"characteristics[{index}].role is not supported: {role}")
 
         char_uuid = _parse_uuid(document.get("uuid"), f"characteristics[{index}].uuid")
