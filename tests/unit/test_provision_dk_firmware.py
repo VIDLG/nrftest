@@ -25,6 +25,7 @@ from tools import provision_dk_firmware as provision
 from tools.blehub_fixture_policy import MULTIFUNCTION_CAPABILITIES
 from tools.build_firmware import NRF52840DK_TARGET
 from tools.config import ResolvedValue
+from tools.firmware_image import NOTIFICATION_OBSERVATION_CAPABILITY
 from tools.flash_dk_firmware import DkFirmwareSnapshot
 from tools.provision_dk_firmware import ProvisionError, assert_attestation_matches_contract
 from tools.setup_upstream import load_upstream_pins
@@ -71,6 +72,24 @@ def test_installed_attestation_matches_contract(tmp_path: Path) -> None:
     contract, attestation = _write_documents(tmp_path)
 
     assert_attestation_matches_contract(contract, attestation)
+
+
+@pytest.mark.parametrize("expected_observer", [False, True])
+@pytest.mark.parametrize("installed_observer", [False, True])
+def test_reviewed_capability_variants_must_match_exactly(
+    tmp_path: Path, expected_observer: bool, installed_observer: bool
+) -> None:
+    contract, attestation = _write_documents(tmp_path)
+    for path, observed in ((contract, expected_observer), (attestation, installed_observer)):
+        document = json.loads(path.read_text(encoding="utf-8"))
+        if observed:
+            document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
+        path.write_text(json.dumps(document), encoding="utf-8")
+    if expected_observer == installed_observer:
+        assert_attestation_matches_contract(contract, attestation)
+    else:
+        with pytest.raises(ProvisionError, match="capabilities"):
+            assert_attestation_matches_contract(contract, attestation)
 
 
 def test_wrong_image_fails_closed(tmp_path: Path) -> None:
@@ -251,6 +270,28 @@ def provision_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Provision
     monkeypatch.setattr(provision, "flash_dk_firmware", flash)
     monkeypatch.setattr(provision, "run_attestation", capture)
     return case
+
+
+@pytest.mark.parametrize("mismatch", ["contract", "installed"])
+def test_variant_mismatch_rejects_before_flash_or_after_attestation(
+    provision_case: ProvisionCase, mismatch: str
+) -> None:
+    case = provision_case
+    if mismatch == "contract":
+        document = json.loads(case.contract.read_text(encoding="utf-8"))
+        document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
+        case.contract.write_text(json.dumps(document), encoding="utf-8")
+    else:
+        case.installed["capabilities"] = [
+            *MULTIFUNCTION_CAPABILITIES,
+            NOTIFICATION_OBSERVATION_CAPABILITY,
+        ]
+    with pytest.raises(ProvisionError, match="capabilities"):
+        case.run()
+    assert case.calls == ([] if mismatch == "contract" else ["flash", "attest"])
+    report = case.report()
+    assert report["outcome"] == "failure"
+    assert report["phase"] == ("preflight" if mismatch == "contract" else "contract_verify")
 
 
 def test_contract_and_attestation_b_cannot_authorize_manifest_a(

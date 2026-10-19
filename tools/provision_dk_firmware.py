@@ -127,7 +127,7 @@ def _assert_identity_matches(
             validate_attestation_envelope(identity)
         except FirmwareImageError as error:
             raise ProvisionError(str(error)) from error
-    for field in sorted(ATTESTATION_KEYS - {"schema_version", "capabilities"}):
+    for field in sorted(ATTESTATION_KEYS - {"schema_version"}):
         if expected.get(field) != actual.get(field):
             raise ProvisionError(
                 f"installed fixture mismatch for {field}: "
