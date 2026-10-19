@@ -23,6 +23,7 @@ from tools.config import PROJECT_ROOT, ConfigError, ResolvedValue, resolve_curre
 from tools.firmware_image import (
     ATTESTATION_CAPABILITY_SLOTS,
     IMAGE_SETTING_KEYS,
+    NOTIFICATION_OBSERVATION_CAPABILITY,
     REGRESSION_SETTING,
     FirmwareImageError,
     FirmwareImageRequest,
@@ -796,7 +797,18 @@ def validate_attestation_config(
         raise FirmwareBuildError("attestation capability count is missing or invalid") from error
     if not 1 <= count <= ATTESTATION_CAPABILITY_SLOTS:
         raise FirmwareBuildError("attestation capability count must be between 1 and 16")
-    identity["capabilities"] = [text(f"CAPABILITY_{index}") for index in range(count)]
+    capabilities = [text(f"CAPABILITY_{index}") for index in range(count)]
+    observing = values.get("CONFIG_BTTESTER_NOTIFY_OBSERVATION") == "y"
+    if (NOTIFICATION_OBSERVATION_CAPABILITY in capabilities) != observing:
+        raise FirmwareBuildError(
+            "notification observation capability must match CONFIG_BTTESTER_NOTIFY_OBSERVATION=y"
+        )
+    if (values.get("CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER") == "y") != observing:
+        raise FirmwareBuildError(
+            "CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER must be y exactly when "
+            "CONFIG_BTTESTER_NOTIFY_OBSERVATION=y"
+        )
+    identity["capabilities"] = capabilities
     for index in range(count, ATTESTATION_CAPABILITY_SLOTS):
         if values.get(f"CONFIG_BTTESTER_BLEHUB_CAPABILITY_{index}") != '""':
             raise FirmwareBuildError("unused attestation capability slots must be explicitly empty")

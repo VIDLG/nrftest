@@ -18,6 +18,12 @@ ATTESTATION_TEXT_MAX_BYTES = 320
 ATTESTATION_PAYLOAD_MAX_BYTES = 1019
 SUPPORTED_IMAGE_BOARDS = frozenset({"nrf52840dk/nrf52840", "nrf52840dongle/nrf52840"})
 REGRESSION_SETTING = "CONFIG_BT_TESTING_ATT_FAULT_REGRESSION"
+NOTIFICATION_OBSERVATION_CAPABILITY = "notification-tx-observation-v1"
+NOTIFICATION_OBSERVATION_SETTINGS = (
+    ("CONFIG_BTTESTER_NOTIFY_OBSERVATION", "y"),
+    ("CONFIG_BT_GATT_NOTIFY_MULTIPLE", "y"),
+    ("CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS", "1"),
+)
 _IMAGE_SETTING_VALUES = {
     "CONFIG_BT_TESTING_ATT_FAULT": frozenset({"y", "n"}),
     "CONFIG_BTTESTER_ATT_FAULT": frozenset({"y", "n"}),
@@ -25,9 +31,15 @@ _IMAGE_SETTING_VALUES = {
     "CONFIG_BT_MAX_CONN": frozenset({"1"}),
     "CONFIG_BT_EATT": frozenset({"n"}),
     REGRESSION_SETTING: frozenset({"n"}),
+    "CONFIG_BTTESTER_NOTIFY_OBSERVATION": frozenset({"y", "n"}),
+    "CONFIG_BT_GATT_NOTIFY_MULTIPLE": frozenset({"y"}),
+    "CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS": frozenset({"1"}),
 }
 IMAGE_SETTING_KEYS = frozenset(_IMAGE_SETTING_VALUES)
-_REQUIRED_IMAGE_SETTINGS = IMAGE_SETTING_KEYS - {REGRESSION_SETTING}
+_REQUIRED_IMAGE_SETTINGS = IMAGE_SETTING_KEYS - {
+    REGRESSION_SETTING,
+    *(key for key, _ in NOTIFICATION_OBSERVATION_SETTINGS),
+}
 _DECLARATION_FIELDS = frozenset(
     {
         "schema_version",
@@ -141,7 +153,7 @@ def validate_image_settings(raw: object) -> tuple[tuple[str, str], ...]:
     settings = cast(dict[object, object], raw)
     if not _REQUIRED_IMAGE_SETTINGS <= settings.keys() <= _IMAGE_SETTING_VALUES.keys():
         raise FirmwareImageError(
-            "image settings must contain the five known keys, plus optional " + REGRESSION_SETTING
+            "image settings must contain the five required keys and only known optional settings"
         )
     result: list[tuple[str, str]] = []
     for key, value in settings.items():
@@ -152,6 +164,14 @@ def validate_image_settings(raw: object) -> tuple[tuple[str, str], ...]:
         result.append((key, value))
     if settings["CONFIG_BT_TESTING_ATT_FAULT"] != settings["CONFIG_BTTESTER_ATT_FAULT"]:
         raise FirmwareImageError("image settings fault switches must agree")
+    if settings.get("CONFIG_BTTESTER_NOTIFY_OBSERVATION") == "y" and (
+        settings["CONFIG_BTTESTER_ATT_FAULT"] != "y"
+        or any(settings.get(key) != value for key, value in NOTIFICATION_OBSERVATION_SETTINGS)
+    ):
+        raise FirmwareImageError(
+            "notification observation settings require the fault engine and explicit "
+            "CONFIG_BT_GATT_NOTIFY_MULTIPLE=y, CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS=1"
+        )
     return tuple(result)
 
 
@@ -215,6 +235,13 @@ class ImageDeclaration:
         if not isinstance(raw_capabilities, list):
             raise FirmwareImageError("capabilities must be a non-empty list of strings")
         capabilities = [_text(item, "capability") for item in cast(list[object], raw_capabilities)]
+        if (NOTIFICATION_OBSERVATION_CAPABILITY in capabilities) != (
+            dict(settings).get("CONFIG_BTTESTER_NOTIFY_OBSERVATION") == "y"
+        ):
+            raise FirmwareImageError(
+                "notification observation capability must match "
+                "CONFIG_BTTESTER_NOTIFY_OBSERVATION=y"
+            )
         # The actual local name is checked when its profile snapshot is loaded.
         _ = validate_attestation_envelope({**raw, "local_name": "x"})
         return cls(

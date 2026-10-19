@@ -38,7 +38,12 @@ from tools.build_firmware import (
     validate_required_config,
 )
 from tools.config import ResolvedValue
-from tools.firmware_image import REGRESSION_SETTING, FirmwareImageRequest
+from tools.firmware_image import (
+    NOTIFICATION_OBSERVATION_CAPABILITY,
+    NOTIFICATION_OBSERVATION_SETTINGS,
+    REGRESSION_SETTING,
+    FirmwareImageRequest,
+)
 from tools.setup_host_tools import load_dtc_pin, managed_dtc_path
 from tools.setup_upstream import SetupError
 
@@ -534,6 +539,130 @@ def test_v2_rejects_obsolete_read_hold_leak(
     assert len(calls) == failure_pass
     assert not (calls[0][0] / "nrftest-build-manifest.json").exists()
     assert not _staging_path(calls[0]).parent.exists()
+
+
+@pytest.mark.parametrize("observed", [False, True])
+@pytest.mark.parametrize("failure_pass", [1, 2])
+@pytest.mark.parametrize(
+    "mutation",
+    ["none", "capability", "tester", "hook-missing", "hook-wrong", "multiple", "flush"],
+)
+def test_compiled_notification_capability_truth_in_each_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observed: bool,
+    failure_pass: int,
+    mutation: str,
+) -> None:
+    declaration, profile = _image_inputs(tmp_path)
+    document = multifunction_document("a")
+    if observed:
+        document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
+        document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+    declaration.write_text(json.dumps(document), encoding="utf-8")
+
+    def resolve(call: int, values: dict[str, str]) -> None:
+        # Kconfig defaults from the original installed transport remain y/1.
+        values.update(
+            {
+                "CONFIG_BT_GATT_NOTIFY_MULTIPLE": "y",
+                "CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS": "1",
+                "CONFIG_BTTESTER_NOTIFY_OBSERVATION": "y" if observed else "n",
+                "CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER": "y" if observed else "n",
+            }
+        )
+        if call != failure_pass:
+            return
+        if mutation == "capability":
+            if observed:
+                values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT"] = "11"
+                values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_11"] = '""'
+            else:
+                values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT"] = "12"
+                values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_11"] = json.dumps(
+                    NOTIFICATION_OBSERVATION_CAPABILITY
+                )
+        elif mutation == "tester":
+            values["CONFIG_BTTESTER_NOTIFY_OBSERVATION"] = "n" if observed else "y"
+        elif mutation == "hook-missing":
+            values.pop("CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER")
+        elif mutation == "hook-wrong":
+            values["CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER"] = "n" if observed else "y"
+        elif mutation == "multiple":
+            values["CONFIG_BT_GATT_NOTIFY_MULTIPLE"] = "n"
+        elif mutation == "flush":
+            values["CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS"] = "0"
+
+    calls = _mock_builder(tmp_path, monkeypatch, declaration, profile, resolve)
+    accepted = mutation == "none" or (not observed and mutation == "hook-missing")
+    if accepted:
+        manifest = load_json_object(
+            firmware.build_firmware(
+                _build_settings(tmp_path), image_declaration=declaration, rf_profile=profile
+            )
+        )
+        identity = json_object(json_object(manifest["attestation"])["installed_identity"])
+        assert identity["capabilities"] == document["capabilities"]
+        assert len(calls) == 2
+    else:
+        with pytest.raises(FirmwareBuildError):
+            firmware.build_firmware(
+                _build_settings(tmp_path), image_declaration=declaration, rf_profile=profile
+            )
+        assert len(calls) == failure_pass
+        assert not (calls[0][0] / "nrftest-build-manifest.json").exists()
+
+
+def test_observer_request_rejects_source_missing_the_optional_tester_symbol(tmp_path: Path) -> None:
+    declaration, profile = _image_inputs(tmp_path)
+    request = FirmwareImageRequest.load(declaration, profile)
+    generated = tmp_path / "rendered.conf"
+    application = tmp_path / "tester"
+    application.mkdir()
+    # Original source supports the eleven-capability image but not the optional observer.
+    generated.write_text(request.render_attestation_config(), encoding="utf-8")
+    symbols = parse_dotconfig(generated)
+    (application / "Kconfig").write_text(
+        "\n".join("config " + name.removeprefix("CONFIG_") for name in symbols), encoding="utf-8"
+    )
+    _require_attestation_symbols(application, generated)
+    document = multifunction_document("a")
+    document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
+    document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+    declaration.write_text(json.dumps(document), encoding="utf-8")
+    generated.write_text(
+        FirmwareImageRequest.load(declaration, profile).render_attestation_config(),
+        encoding="utf-8",
+    )
+    with pytest.raises(FirmwareBuildError, match="CONFIG_BTTESTER_NOTIFY_OBSERVATION"):
+        _require_attestation_symbols(application, generated)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_compiled_observer_cannot_lie_even_with_matching_rendered_profile(
+    tmp_path: Path, enabled: bool
+) -> None:
+    declaration, profile = _image_inputs(tmp_path)
+    generated = tmp_path / "rendered.conf"
+    generated.write_text(
+        FirmwareImageRequest.load(declaration, profile).render_attestation_config(),
+        encoding="utf-8",
+    )
+    values = parse_dotconfig(generated)
+    values.update(dict(NOTIFICATION_OBSERVATION_SETTINGS))
+    values["CONFIG_BTTESTER_NOTIFY_OBSERVATION"] = "y" if enabled else "n"
+    values["CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER"] = "y" if enabled else "n"
+    if not enabled:
+        values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT"] = "12"
+        values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_11"] = json.dumps(
+            NOTIFICATION_OBSERVATION_CAPABILITY
+        )
+    # Mirror the forgery in the generated profile to exercise truth, not simple equality.
+    generated.write_text(
+        "\n".join(f"{key}={value}" for key, value in values.items()), encoding="utf-8"
+    )
+    with pytest.raises(FirmwareBuildError, match="capability must match"):
+        validate_attestation_config(values, generated, NRF52840DK_TARGET)
 
 
 def test_multifunction_two_pass_build_preserves_exact_identity_and_source_audit(

@@ -14,6 +14,8 @@ from tools.blehub_fixture_policy import (
 )
 from tools.config import PROJECT_ROOT
 from tools.firmware_image import (
+    NOTIFICATION_OBSERVATION_CAPABILITY,
+    NOTIFICATION_OBSERVATION_SETTINGS,
     REGRESSION_SETTING,
     FirmwareImageError,
     FirmwareImageRequest,
@@ -374,6 +376,138 @@ def test_profile_requires_normal_five_roles_without_read_authorization(
         with pytest.raises(FirmwareImageError):
             request = FirmwareImageRequest.load(declaration_path, profile_path)
             validate_blehub_fixture_request(request)
+
+
+@pytest.mark.parametrize("slot", ["a", "b"])
+def test_notification_observation_request_is_exact_and_preserves_notify_multiple(
+    tmp_path: Path, slot: str
+) -> None:
+    document = multifunction_document(slot)
+    capability = NOTIFICATION_OBSERVATION_CAPABILITY
+    assert capability == "notification-tx-observation-v1" and len(capability.encode()) == 30
+    document["capabilities"].append(capability)
+    document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+    declaration, profile = tmp_path / "image.json", tmp_path / "profile.json"
+    declaration.write_text(json.dumps(document), encoding="utf-8")
+    profile.write_text(json.dumps(multifunction_profile_document(slot)), encoding="utf-8")
+    request = FirmwareImageRequest.load(declaration, profile)
+    validate_blehub_fixture_request(request)
+    rendered = request.render_attestation_config()
+    assert "CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT=12\n" in rendered
+    assert f'CONFIG_BTTESTER_BLEHUB_CAPABILITY_11="{capability}"\n' in rendered
+    for key, value in NOTIFICATION_OBSERVATION_SETTINGS:
+        assert f"{key}={value}\n" in rendered
+    assert "CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER=" not in rendered
+    assert (
+        validate_attestation_envelope({**document, "local_name": request.profile.local_name})
+        <= 1019
+    )
+
+    for observed in (False, True):
+        base = multifunction_document(slot)
+        if observed:
+            base["capabilities"].append(capability)
+            base["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+        # Safe generic switches cannot silently widen named RF admission.
+        for key, value in (
+            (REGRESSION_SETTING, "n"),
+            ("CONFIG_BTTESTER_NOTIFY_OBSERVATION", "n"),
+            ("CONFIG_BT_GATT_NOTIFY_MULTIPLE", "y"),
+            ("CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS", "1"),
+        ):
+            settings = {**base["settings"], key: value}
+            if settings == base["settings"] or (not observed and key == REGRESSION_SETTING):
+                continue
+            declaration.write_text(json.dumps({**base, "settings": settings}), encoding="utf-8")
+            with pytest.raises(FirmwareImageError):
+                validate_blehub_fixture_request(FirmwareImageRequest.load(declaration, profile))
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        [
+            *MULTIFUNCTION_CAPABILITIES[:index],
+            NOTIFICATION_OBSERVATION_CAPABILITY,
+            *MULTIFUNCTION_CAPABILITIES[index:],
+        ]
+        for index in range(len(MULTIFUNCTION_CAPABILITIES))
+    ]
+    + [
+        [*MULTIFUNCTION_CAPABILITIES, NOTIFICATION_OBSERVATION_CAPABILITY, extra]
+        for extra in (
+            "unknown",
+            "notification-tx-observation-v2",
+            "notification-tx-observation-v1x",
+        )
+    ]
+    + [
+        [
+            *MULTIFUNCTION_CAPABILITIES[:index],
+            MULTIFUNCTION_CAPABILITIES[index + 1],
+            MULTIFUNCTION_CAPABILITIES[index],
+            *MULTIFUNCTION_CAPABILITIES[index + 2 :],
+            NOTIFICATION_OBSERVATION_CAPABILITY,
+        ]
+        for index in range(len(MULTIFUNCTION_CAPABILITIES) - 1)
+    ],
+)
+def test_observer_does_not_admit_reordering_or_unknown_supersets(capabilities: list[str]) -> None:
+    with pytest.raises(FirmwareImageError, match="exact ordered eleven"):
+        validate_blehub_fixture_identity({**multifunction_document(), "capabilities": capabilities})
+
+
+@pytest.mark.parametrize("capability", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_notification_capability_must_match_requested_config(
+    capability: bool, enabled: bool
+) -> None:
+    document = multifunction_document()
+    if capability:
+        document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
+    if enabled:
+        document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+    if capability != enabled:
+        with pytest.raises(FirmwareImageError, match="capability must match"):
+            ImageDeclaration.from_document(document)
+    else:
+        ImageDeclaration.from_document(document)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("CONFIG_BTTESTER_NOTIFY_OBSERVATION", "y\nCONFIG_BT_EATT=y"),
+        ("CONFIG_BT_GATT_NOTIFY_MULTIPLE", "n"),
+        ("CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS", "0"),
+        ("CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS", "2"),
+        ("CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS", 1),
+        ("CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER", "y"),
+        ("CONFIG_BTTESTER_NOTIFY_UNKNOWN", "y"),
+    ]
+    + [(key, None) for key, _ in NOTIFICATION_OBSERVATION_SETTINGS],
+)
+def test_observation_settings_remain_bounded(key: str, value: object) -> None:
+    document = multifunction_document()
+    document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
+    document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+    if value is None:
+        document["settings"].pop(key)
+    else:
+        document["settings"][key] = value
+    with pytest.raises(FirmwareImageError):
+        ImageDeclaration.from_document(document)
+
+
+def test_observer_requires_existing_fault_safety() -> None:
+    document = multifunction_document()
+    document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
+    document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+    document["settings"].update(
+        {"CONFIG_BT_TESTING_ATT_FAULT": "n", "CONFIG_BTTESTER_ATT_FAULT": "n"}
+    )
+    with pytest.raises(FirmwareImageError, match="require the fault engine"):
+        ImageDeclaration.from_document(document)
 
 
 def envelope() -> dict[str, Any]:

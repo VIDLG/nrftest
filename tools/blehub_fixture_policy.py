@@ -10,6 +10,8 @@ from collections.abc import Mapping
 
 from host.nrftest.profile import EXTENDED_GATT_ROLES
 from tools.firmware_image import (
+    NOTIFICATION_OBSERVATION_CAPABILITY,
+    NOTIFICATION_OBSERVATION_SETTINGS,
     FirmwareImageError,
     FirmwareImageRequest,
     validate_attestation_envelope,
@@ -40,7 +42,7 @@ MULTIFUNCTION_SETTINGS = (
 
 
 def validate_blehub_fixture_identity(identity: Mapping[str, object]) -> None:
-    """Admit only the exact reviewed A/B v2 family, never a capability superset."""
+    """Admit the two exact A/B v2 capability variants, never arbitrary supersets."""
     validate_image_identity(identity)
     image_id = identity.get("image_id")
     profiles = {
@@ -57,8 +59,14 @@ def validate_blehub_fixture_identity(identity: Mapping[str, object]) -> None:
         raise FirmwareImageError("profile_id must match the selected v2 A/B image_id")
     if identity.get("fixture_role", "multifunction-rf") != "multifunction-rf":
         raise FirmwareImageError("fixture_role must be multifunction-rf (forward-only v2)")
-    if identity.get("capabilities") != list(MULTIFUNCTION_CAPABILITIES):
-        raise FirmwareImageError("multifunction-rf capabilities must be the exact ordered eleven")
+    if identity.get("capabilities") not in (
+        list(MULTIFUNCTION_CAPABILITIES),
+        [*MULTIFUNCTION_CAPABILITIES, NOTIFICATION_OBSERVATION_CAPABILITY],
+    ):
+        raise FirmwareImageError(
+            "multifunction-rf capabilities must be the exact ordered eleven, "
+            "optionally followed only by " + NOTIFICATION_OBSERVATION_CAPABILITY
+        )
 
 
 def validate_blehub_fixture_request(request: FirmwareImageRequest) -> None:
@@ -67,9 +75,15 @@ def validate_blehub_fixture_request(request: FirmwareImageRequest) -> None:
     validate_blehub_fixture_identity(identity)
     _ = validate_attestation_envelope(identity)
     settings = dict(validate_image_settings(dict(request.declaration.settings)))
-    _ = settings.pop("CONFIG_BT_TESTING_ATT_FAULT_REGRESSION", None)
-    if settings != dict(MULTIFUNCTION_SETTINGS):
-        raise FirmwareImageError("BleHub multifunction-rf settings must enable the fault engine")
+    expected = dict(MULTIFUNCTION_SETTINGS)
+    if NOTIFICATION_OBSERVATION_CAPABILITY in request.declaration.capabilities:
+        expected.update(NOTIFICATION_OBSERVATION_SETTINGS)
+    else:
+        _ = settings.pop("CONFIG_BT_TESTING_ATT_FAULT_REGRESSION", None)
+    if settings != expected:
+        raise FirmwareImageError(
+            "BleHub multifunction-rf settings must match the exact capability variant"
+        )
     if (
         frozenset(item.role for item in request.profile.service.characteristics)
         != EXTENDED_GATT_ROLES
