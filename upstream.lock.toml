@@ -2,11 +2,11 @@
 # tools/setup_upstream.py 使用这些固定值安装和验证源码；本机安装路径由 nrftest.local.toml 提供。
 
 schema_version = 1
-checked_at = "2026-10-18"
+checked_at = "2026-10-19"
 
 [zephyr]
 repository = "https://github.com/VIDLG/zephyr.git"
-commit = "d9096bd963e24bf157641f537443134676dc0a1d"
+commit = "b59a7aa1191cc7b110e0bde74387b70d71c24659"
 sdk_version = "1.0.1"
 sdk_installer = "west sdk install"
 sdk_gnu_toolchains = ["arm-zephyr-eabi"]
