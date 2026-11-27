@@ -2,7 +2,7 @@
 # tools/setup_upstream.py 使用这些固定值安装和验证源码；本机安装路径由 nrftest.local.toml 提供。
 
 schema_version = 1
-checked_at = "2026-10-19"
+checked_at = "2026-11-27"
 
 [zephyr]
 repository = "https://github.com/VIDLG/zephyr.git"
@@ -15,6 +15,6 @@ license = "Apache-2.0"
 [autopts]
 repository = "https://github.com/VIDLG/auto-pts.git"
 branch = "master"
-commit = "955f014070c21a3fe8a04a55acc4006917b1d509"
+commit = "83ac7d28e480c0cb6a36eeb6f5bc00ea28daae47"
 license = "GPL-2.0"
 btp_compatibility = "unverified; requires the Phase 0 direct probe"
