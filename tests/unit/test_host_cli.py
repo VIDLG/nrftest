@@ -11,6 +11,7 @@ from host.nrftest.profile import PeripheralProfile
 from host.nrftest.resource_lease import DeviceLease
 from tools import setup_upstream
 from tools.config import ResolvedValue
+from tools.git_repository import GitRepositoryError
 from tools.setup_upstream import SetupError
 
 
@@ -31,6 +32,7 @@ class AttestationCase:
     settings: dict[str, ResolvedValue]
     output: Path
     source_calls: list[list[str]]
+    repository: Mock
     fixture: Mock
     open_fixture: Mock
 
@@ -38,27 +40,23 @@ class AttestationCase:
 @pytest.fixture
 def attestation_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AttestationCase:
     root = tmp_path / "autopts"
-    (root / ".git").mkdir(parents=True)
+    repository = Mock()
+    repository.origin_url = cli.load_upstream_pins().autopts.repository
+    repository.head_sha = cli.load_upstream_pins().autopts.commit
+    repository.status_porcelain = ""
     settings = {
         "autopts_root": ResolvedValue(str(root), "test"),
         "reports_dir": ResolvedValue(str(tmp_path / "reports"), "test"),
         "device_port": ResolvedValue("mock-port", "test"),
         "device_serial": ResolvedValue("000123", "test"),
     }
-    pins = cli.load_upstream_pins()
     source_calls: list[list[str]] = []
 
-    def capture(command: list[str], *, cwd: Path) -> str:
-        assert cwd == root  # Protocol validation must never inspect the Zephyr tree.
-        source_calls.append(command)
-        if command == ["git", "remote", "get-url", "origin"]:
-            return pins.autopts.repository
-        if command == ["git", "rev-parse", "HEAD"]:
-            return pins.autopts.commit
-        assert command == ["git", "status", "--porcelain=v1", "--untracked-files=all"]
-        return ""
-
-    monkeypatch.setattr(setup_upstream, "_capture", capture)
+    monkeypatch.setattr(
+        setup_upstream.GitRepository,
+        "open",
+        staticmethod(lambda path: repository),
+    )
     monkeypatch.setattr(
         cli, "verify_upstream", Mock(side_effect=AssertionError("unrelated firmware build gate"))
     )
@@ -83,7 +81,12 @@ def attestation_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Attesta
     open_fixture = Mock(return_value=fixture)
     monkeypatch.setattr(cli.PeripheralFixture, "open", open_fixture)
     return AttestationCase(
-        settings, tmp_path / "attestation.json", source_calls, fixture, open_fixture
+        settings,
+        tmp_path / "attestation.json",
+        source_calls,
+        repository,
+        fixture,
+        open_fixture,
     )
 
 
@@ -108,11 +111,7 @@ def test_read_only_attestation_ignores_local_firmware_build_inputs(
         assert environment.port_name == "mock-port"
     case.fixture.read_blehub_attestation.assert_called_once_with()
     case.fixture.close.assert_called_once_with()
-    assert case.source_calls == [
-        ["git", "remote", "get-url", "origin"],
-        ["git", "rev-parse", "HEAD"],
-        ["git", "status", "--porcelain=v1", "--untracked-files=all"],
-    ]
+    assert case.source_calls == []
     document = json.loads(report.read_bytes())
     assert document["outcome"] == "pass"
     assert document["operation"] == "read-only-installed-image-attestation"
@@ -130,23 +129,21 @@ def test_attestation_requires_locked_clean_autopts_before_transport_access(
 ) -> None:
     case = attestation_case
     if failure == "missing":
-        root = Path(str(case.settings["autopts_root"].value))
-        (root / ".git").rmdir()
+        monkeypatch.setattr(
+            setup_upstream.GitRepository,
+            "open",
+            staticmethod(
+                lambda path: (_ for _ in ()).throw(GitRepositoryError("missing repository"))
+            ),
+        )
     elif failure == "unconfigured":
         case.settings["autopts_root"] = ResolvedValue(None, "unset")
+    elif failure == "origin":
+        case.repository.origin_url = "wrong-source"
+    elif failure == "revision":
+        case.repository.head_sha = "wrong-source"
     else:
-        original = setup_upstream._capture
-
-        def capture(command: list[str], *, cwd: Path) -> str:
-            if (failure == "origin" and command[1] == "remote") or (
-                failure == "revision" and command[1] == "rev-parse"
-            ):
-                return "wrong-source"
-            if failure == "dirty" and command[1] == "status":
-                return " M autopts/pybtp/btp.py"
-            return original(command, cwd=cwd)
-
-        monkeypatch.setattr(setup_upstream, "_capture", capture)
+        case.repository.status_porcelain = " M autopts/pybtp/btp.py"
     with pytest.raises((SetupError, cli.HostCliError)):
         cli.run_attestation(case.settings, output_path=case.output)
     case.open_fixture.assert_not_called()

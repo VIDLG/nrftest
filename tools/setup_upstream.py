@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import cast
 
 from tools.config import PROJECT_ROOT, ResolvedValue, resolve_current_settings
+from tools.git_repository import GitRepository, GitRepositoryError
 
 LOCK_PATH = PROJECT_ROOT / "upstream.lock.toml"
 SOURCES_READY_MARKER = ".nrftest-sources-ready"
@@ -151,7 +152,10 @@ def _normalized_repository(value: str) -> str:
 
 
 def _require_clean_repository(path: Path, description: str) -> None:
-    dirty = _capture(["git", "status", "--porcelain=v1", "--untracked-files=all"], cwd=path)
+    try:
+        dirty = GitRepository.open(path).status_porcelain
+    except GitRepositoryError as error:
+        raise SetupError(str(error)) from error
     if dirty:
         raise SetupError(
             f"{description} contains local changes; a clean locked checkout is required: "
@@ -159,24 +163,39 @@ def _require_clean_repository(path: Path, description: str) -> None:
         )
 
 
-def _validate_repository(path: Path, repository: str, commit: str, name: str) -> None:
-    if not (path / ".git").exists():
-        raise SetupError(f"{name} destination is not a Git checkout: {path}")
-    remote = _capture(["git", "remote", "get-url", "origin"], cwd=path)
+def _validate_repository(
+    path: Path, repository: str, commit: str, name: str, *, require_clean: bool = True
+) -> None:
+    try:
+        repo = GitRepository.open(path)
+        remote = repo.origin_url
+    except GitRepositoryError as error:
+        raise SetupError(f"{name} destination is not a Git checkout: {path}") from error
     if _normalized_repository(remote) != _normalized_repository(repository):
         raise SetupError(
             f"{name} origin mismatch: expected {repository}, found {remote}; "
             + "use a new independent workspace by changing the machine-local configuration; "
             + f"refusing to reset or modify {path}"
         )
-    head = _capture(["git", "rev-parse", "HEAD"], cwd=path)
+    try:
+        head = repo.head_sha
+    except GitRepositoryError as error:
+        raise SetupError(str(error)) from error
     if head != commit:
         raise SetupError(
             f"{name} revision mismatch: expected {commit}, found {head}; "
             + "use a new independent workspace by changing the machine-local configuration; "
             + f"refusing to reset or modify {path}"
         )
-    _require_clean_repository(path, f"{name} checkout")
+    if require_clean:
+        _require_clean_repository(path, f"{name} checkout")
+
+
+def _source_mode(settings: Mapping[str, ResolvedValue]) -> str:
+    mode = settings.get("source_mode", ResolvedValue("release", "default")).value
+    if mode not in {"development", "release"}:
+        raise SetupError("source_mode must be development or release")
+    return mode
 
 
 def _ensure_empty_or_missing(path: Path, description: str) -> None:
@@ -207,37 +226,40 @@ def _validate_zephyr_root_layout(zephyr_root: Path) -> None:
 def _setup_zephyr_sources(
     pin: ZephyrPin,
     zephyr_root: Path,
+    workspace_root: Path,
     *,
     update: bool,
+    allow_dirty: bool = False,
 ) -> None:
     _validate_zephyr_root_layout(zephyr_root)
-    workspace_root = zephyr_root.parent
+    _validate_repository(
+        zephyr_root,
+        pin.repository,
+        pin.commit,
+        "Zephyr",
+        require_clean=not allow_dirty,
+    )
     west_root = workspace_root / ".west"
+    manifest_root = workspace_root / "zephyr"
     marker = workspace_root / SOURCES_READY_MARKER
     if not west_root.exists():
-        if (zephyr_root / ".git").exists():
-            _validate_repository(zephyr_root, pin.repository, pin.commit, "Zephyr")
-            raise SetupError(
-                f"Zephyr checkout exists without a west workspace: {zephyr_root}; "
-                + "use a new independent workspace by changing the machine-local configuration; "
-                + "refusing to modify the existing checkout"
-            )
-        _ensure_empty_or_missing(workspace_root, "Zephyr workspace")
-        workspace_root.parent.mkdir(parents=True, exist_ok=True)
-        _run(
-            [
-                "west",
-                "init",
-                "-m",
-                pin.repository,
-                "--mr",
-                "main",
-                str(workspace_root),
-            ]
-        )
-        _run(["git", "fetch", "origin", pin.commit], cwd=zephyr_root)
-        _run(["git", "checkout", "--detach", pin.commit], cwd=zephyr_root)
-    _validate_repository(zephyr_root, pin.repository, pin.commit, "Zephyr")
+        _ensure_empty_or_missing(workspace_root, "Zephyr west workspace")
+        workspace_root.mkdir(parents=True, exist_ok=True)
+        manifest_root.symlink_to(zephyr_root, target_is_directory=True)
+        _run(["west", "init", "-l", "zephyr"], cwd=workspace_root)
+    elif not manifest_root.exists() and not manifest_root.is_symlink():
+        # Preserve an existing .west/modules cache while migrating from an old
+        # copied or worktree-based manifest checkout.
+        manifest_root.symlink_to(zephyr_root, target_is_directory=True)
+    if not manifest_root.is_symlink() or manifest_root.resolve() != zephyr_root.resolve():
+        raise SetupError("Zephyr west workspace must link zephyr/ to the canonical source checkout")
+    _validate_repository(
+        manifest_root,
+        pin.repository,
+        pin.commit,
+        "Zephyr manifest worktree",
+        require_clean=not allow_dirty,
+    )
     if update or not _marker_matches(marker, pin.commit):
         _run(["west", "update"], cwd=workspace_root)
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -253,17 +275,14 @@ def _validate_autopts_repository(pin: AutoPtsPin, autopts_root: Path) -> None:
 def _setup_autopts(pin: AutoPtsPin, autopts_root: Path) -> None:
     if not autopts_root.exists():
         autopts_root.parent.mkdir(parents=True, exist_ok=True)
-        _run(
-            [
-                "git",
-                "clone",
-                "--filter=blob:none",
-                "--no-checkout",
+        try:
+            _ = GitRepository.clone_blobless(
                 pin.repository,
-                str(autopts_root),
-            ]
-        )
-        _run(["git", "checkout", "--detach", pin.commit], cwd=autopts_root)
+                autopts_root,
+                commit=pin.commit,
+            )
+        except GitRepositoryError as error:
+            raise SetupError(str(error)) from error
     _validate_autopts_repository(pin, autopts_root)
 
 
@@ -275,10 +294,21 @@ def setup_sources(
 ) -> None:
     _require_commands()
     zephyr_root = _required_path(settings, "zephyr_root")
+    west_workspace = _required_path(settings, "west_workspace")
     autopts_root = _required_path(settings, "autopts_root")
     if zephyr_root == autopts_root or zephyr_root in autopts_root.parents:
         raise SetupError("Zephyr and AutoPTS destinations must be independent")
-    _setup_zephyr_sources(pins.zephyr, zephyr_root, update=update)
+    if west_workspace in zephyr_root.parents or west_workspace == zephyr_root:
+        raise SetupError("Zephyr west workspace must be outside the canonical source checkout")
+    if west_workspace == autopts_root or west_workspace in autopts_root.parents:
+        raise SetupError("Zephyr west workspace and AutoPTS destinations must be independent")
+    _setup_zephyr_sources(
+        pins.zephyr,
+        zephyr_root,
+        west_workspace,
+        update=update,
+        allow_dirty=_source_mode(settings) == "development",
+    )
     _setup_autopts(pins.autopts, autopts_root)
 
 
@@ -298,10 +328,10 @@ def _validate_sdk(sdk_root: Path, version: str) -> None:
 
 
 def setup_sdk(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> None:
-    zephyr_root = _required_path(settings, "zephyr_root")
+    west_workspace = _required_path(settings, "west_workspace")
     sdk_root = _required_path(settings, "zephyr_sdk_root")
-    if not zephyr_root.exists():
-        raise SetupError("Zephyr sources are not installed; run setup-upstream-sources first")
+    if not west_workspace.exists():
+        raise SetupError("Zephyr west workspace is not installed; run setup-upstream-sources first")
     if sdk_root.exists():
         _validate_sdk(sdk_root, pins.zephyr.sdk_version)
         print(f"Zephyr SDK already installed: {sdk_root}")
@@ -318,7 +348,7 @@ def setup_sdk(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> None:
         "--gnu-toolchains",
         *pins.zephyr.sdk_gnu_toolchains,
     ]
-    _run(command, cwd=zephyr_root)
+    _run(command, cwd=west_workspace)
     _validate_sdk(sdk_root, pins.zephyr.sdk_version)
 
 
@@ -332,10 +362,12 @@ def _path_state(path: Path) -> str:
 
 def print_status(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> None:
     zephyr_root = _required_path(settings, "zephyr_root")
+    west_workspace = _required_path(settings, "west_workspace")
     sdk_root = _required_path(settings, "zephyr_sdk_root")
     autopts_root = _required_path(settings, "autopts_root")
     print(f"Zephyr: {pins.zephyr.repository} ({pins.zephyr.commit})")
-    print(f"  path: {zephyr_root} [{_path_state(zephyr_root)}]")
+    print(f"  source: {zephyr_root} [{_path_state(zephyr_root)}]")
+    print(f"  west workspace: {west_workspace} [{_path_state(west_workspace)}]")
     print(f"Zephyr SDK: {pins.zephyr.sdk_version}")
     print(f"  path: {sdk_root} [{_path_state(sdk_root)}]")
     print(f"AutoPTS: {pins.autopts.commit}")
@@ -354,11 +386,12 @@ def _validate_west_modules(workspace_root: Path) -> int:
             raise SetupError(f"unexpected west list entry: {line}")
         name, path_text, revision = parts
         repository_path = Path(path_text)
-        expected = _capture(
-            ["git", "rev-parse", f"{revision}^{{commit}}"],
-            cwd=repository_path,
-        )
-        head = _capture(["git", "rev-parse", "HEAD"], cwd=repository_path)
+        try:
+            repository = GitRepository.open(repository_path)
+            expected = repository.resolve(revision)
+            head = repository.head_sha
+        except GitRepositoryError as error:
+            raise SetupError(str(error)) from error
         if head != expected:
             raise SetupError(
                 f"West project {name} revision mismatch: expected {expected}, found {head}"
@@ -373,16 +406,32 @@ def _validate_west_modules(workspace_root: Path) -> int:
 def verify_upstream(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> None:
     _require_commands()
     zephyr_root = _required_path(settings, "zephyr_root")
+    west_workspace = _required_path(settings, "west_workspace")
     sdk_root = _required_path(settings, "zephyr_sdk_root")
     autopts_root = _required_path(settings, "autopts_root")
-    marker = zephyr_root.parent / SOURCES_READY_MARKER
-    _validate_repository(zephyr_root, pins.zephyr.repository, pins.zephyr.commit, "Zephyr")
+    marker = west_workspace / SOURCES_READY_MARKER
+    manifest_root = west_workspace / "zephyr"
+    allow_dirty = _source_mode(settings) == "development"
+    _validate_repository(
+        zephyr_root,
+        pins.zephyr.repository,
+        pins.zephyr.commit,
+        "Zephyr",
+        require_clean=not allow_dirty,
+    )
+    _validate_repository(
+        manifest_root,
+        pins.zephyr.repository,
+        pins.zephyr.commit,
+        "Zephyr manifest worktree",
+        require_clean=not allow_dirty,
+    )
     if not _marker_matches(marker, pins.zephyr.commit):
         raise SetupError(
             "Zephyr west modules completion marker is missing or does not match "
             + f"{pins.zephyr.commit}: {marker}"
         )
-    module_count = _validate_west_modules(zephyr_root.parent)
+    module_count = _validate_west_modules(west_workspace)
     _validate_autopts_repository(pins.autopts, autopts_root)
     _validate_sdk(sdk_root, pins.zephyr.sdk_version)
     print(f"Pinned upstream sources ({module_count} West projects) and Zephyr ARM SDK verified")

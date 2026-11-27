@@ -199,7 +199,11 @@ class BuildInputSnapshot:
 
 
 def _capture_build_inputs(
-    zephyr_root: Path, target: FirmwareTarget, expected_commit: str
+    zephyr_root: Path,
+    target: FirmwareTarget,
+    expected_commit: str,
+    *,
+    allow_dirty: bool = False,
 ) -> BuildInputSnapshot:
     head = _git_bytes(zephyr_root, "rev-parse", "HEAD").decode("ascii").strip()
     if head != expected_commit:
@@ -207,7 +211,7 @@ def _capture_build_inputs(
             f"Tester source HEAD drift: expected {expected_commit}, found {head}"
         )
     status = _git_bytes(zephyr_root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
-    if status:
+    if status and not allow_dirty:
         raise FirmwareBuildError(
             "firmware requires a clean locked Zephyr checkout; local changes found"
         )
@@ -226,7 +230,7 @@ def _capture_build_inputs(
         "--",
         *SOURCE_AUDIT_ROOTS,
     )
-    if patch:
+    if patch and not allow_dirty:
         raise FirmwareBuildError(
             "firmware requires a clean locked Zephyr checkout; local diff found"
         )
@@ -267,7 +271,7 @@ def _capture_build_inputs(
         "source_roots": list(SOURCE_AUDIT_ROOTS),
         "head": head,
         "dirty": bool(status),
-        "evidence": "clean-input-audit",
+        "evidence": "development-input-audit" if allow_dirty else "clean-input-audit",
         "upstream_lock_sha256": sha256_file(LOCK_PATH),
         "scope": (
             "Tester + Bluetooth host + public Bluetooth headers; "
@@ -300,10 +304,17 @@ def _capture_build_inputs(
 
 
 def _verify_build_inputs(
-    snapshot: BuildInputSnapshot, zephyr_root: Path, target: FirmwareTarget, expected_commit: str
+    snapshot: BuildInputSnapshot,
+    zephyr_root: Path,
+    target: FirmwareTarget,
+    expected_commit: str,
+    *,
+    allow_dirty: bool = False,
 ) -> None:
     try:
-        current = _capture_build_inputs(zephyr_root, target, expected_commit)
+        current = _capture_build_inputs(
+            zephyr_root, target, expected_commit, allow_dirty=allow_dirty
+        )
     except (FirmwareBuildError, OSError) as error:
         raise FirmwareBuildError(
             f"Tester build inputs drifted or became unreadable: {error}"
@@ -860,8 +871,14 @@ def build_firmware(
     verify_host_tools(load_dtc_pin(), settings)
 
     zephyr_root = _required_path(settings, "zephyr_root")
+    west_workspace = _required_path(settings, "west_workspace")
+    workspace_zephyr_root = west_workspace / "zephyr"
     sdk_root = _required_path(settings, "zephyr_sdk_root")
-    upstream_application = zephyr_root / APPLICATION_RELATIVE_PATH
+    source_mode = settings.get("source_mode", ResolvedValue("release", "default")).value
+    if source_mode not in {"development", "release"}:
+        raise FirmwareBuildError("source_mode must be development or release")
+    allow_dirty_source = source_mode == "development"
+    upstream_application = workspace_zephyr_root / APPLICATION_RELATIVE_PATH
     for required in (upstream_application, target.config_path, target.overlay_path):
         if not required.exists():
             raise FirmwareBuildError(f"required firmware input does not exist: {required}")
@@ -873,7 +890,12 @@ def build_firmware(
     if source_text is not None and source_profile is not None:
         _require_attestation_symbols(upstream_application, source_profile, profile_text=source_text)
 
-    build_inputs = _capture_build_inputs(zephyr_root, target, pins.zephyr.commit)
+    build_inputs = _capture_build_inputs(
+        zephyr_root,
+        target,
+        pins.zephyr.commit,
+        allow_dirty=allow_dirty_source,
+    )
     if request is not None:
         validate_source_inventory(build_inputs.provenance())
     staging_directory: Path | None = None
@@ -904,14 +926,26 @@ def build_firmware(
             f"-DDTC_OVERLAY_FILE={target.overlay_path.as_posix()}",
         ]
         _reject_linked_build_outputs(build_root)
-        _verify_build_inputs(build_inputs, zephyr_root, target, pins.zephyr.commit)
+        _verify_build_inputs(
+            build_inputs,
+            zephyr_root,
+            target,
+            pins.zephyr.commit,
+            allow_dirty=allow_dirty_source,
+        )
         _run_build(
             command,
-            cwd=zephyr_root.parent,
-            environment=_build_environment(settings, zephyr_root, sdk_root),
+            cwd=west_workspace,
+            environment=_build_environment(settings, workspace_zephyr_root, sdk_root),
         )
         _reject_linked_build_outputs(build_root)
-        _verify_build_inputs(build_inputs, zephyr_root, target, pins.zephyr.commit)
+        _verify_build_inputs(
+            build_inputs,
+            zephyr_root,
+            target,
+            pins.zephyr.commit,
+            allow_dirty=allow_dirty_source,
+        )
         if request is not None and generated_profile is not None:
             validate_attestation_config(
                 parse_dotconfig(build_root / "zephyr" / ".config"), generated_profile, target
@@ -923,14 +957,26 @@ def build_firmware(
                 generated_profile,
                 request.render_attestation_config(normalized_image_sha256).encode("utf-8"),
             )
-            _verify_build_inputs(build_inputs, zephyr_root, target, pins.zephyr.commit)
+            _verify_build_inputs(
+                build_inputs,
+                zephyr_root,
+                target,
+                pins.zephyr.commit,
+                allow_dirty=allow_dirty_source,
+            )
             _run_build(
                 command,
-                cwd=zephyr_root.parent,
-                environment=_build_environment(settings, zephyr_root, sdk_root),
+                cwd=west_workspace,
+                environment=_build_environment(settings, workspace_zephyr_root, sdk_root),
             )
             _reject_linked_build_outputs(build_root)
-            _verify_build_inputs(build_inputs, zephyr_root, target, pins.zephyr.commit)
+            _verify_build_inputs(
+                build_inputs,
+                zephyr_root,
+                target,
+                pins.zephyr.commit,
+                allow_dirty=allow_dirty_source,
+            )
             installed_identity = validate_attestation_config(
                 parse_dotconfig(build_root / "zephyr" / ".config"), generated_profile, target
             )
@@ -953,9 +999,21 @@ def build_firmware(
     if request is not None:
         _safe_write(build_root / "image-declaration.json", request.declaration_source.content)
         _safe_write(build_root / "rf-profile.json", request.profile_source.content)
-    _verify_build_inputs(build_inputs, zephyr_root, target, pins.zephyr.commit)
+    _verify_build_inputs(
+        build_inputs,
+        zephyr_root,
+        target,
+        pins.zephyr.commit,
+        allow_dirty=allow_dirty_source,
+    )
     verify_upstream(pins, settings)
-    _verify_build_inputs(build_inputs, zephyr_root, target, pins.zephyr.commit)
+    _verify_build_inputs(
+        build_inputs,
+        zephyr_root,
+        target,
+        pins.zephyr.commit,
+        allow_dirty=allow_dirty_source,
+    )
     build_inputs.publish(build_root)
     manifest = _write_manifest(
         build_root,

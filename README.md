@@ -65,6 +65,22 @@ pixi run just test
 `host-attestation` 只通过 BTP 读取当前 installed image，driver/udev 安装由可能请求
 UAC/sudo 的 `setup-platform-provisioning` 单独处理。
 
+### Fork checkout 与 west workspace 复用
+
+nrftest 不把 Zephyr 或 AutoPTS 作为 submodule。`upstream.lock.toml` 固定 fork
+repository 和精确 commit；`nrftest.local.toml` 提供本机 checkout/workspace 路径。
+
+`[toolchains].zephyr_root` 是唯一 canonical Zephyr fork checkout，必须匹配
+`upstream.lock.toml`；`[toolchains].west_workspace` 是生成的 west workspace，保存
+`.west/`、modules 和 build state，并包含一个指向 canonical checkout 的 `zephyr/`
+manifest symlink，不是第二个 clone。
+
+`source_mode=development` 用于本地调试：workspace 直接复用 `contrib/zephyr` 的 dirty
+working tree，构建会保存 dirty status 和 patch，但这种产物不能 export contract 或
+provision。提交 fork 并准备发布时切换 `source_mode=release`；该模式要求 Zephyr 和
+AutoPTS clean、locked、可复现。`setup-upstream-sources` 只同步 manifest 声明的 modules，
+已有 workspace 直接复用。普通 build/test 不会自动 reset 或刷写硬件。
+
 PCA10059 和 DK 的构建/烧录入口保持分离，避免把 DK 错当成 dongle bootloader：
 
 ```text
@@ -216,6 +232,16 @@ VCOM 路径区分。J-Link USB/debugger serial 的十进制前导零不改变物
 readiness、EOF release、冲突和失败回收已通过软件测试；Windows descendant cleanup 尚未验证。
 真实 provision/readback 和 RN same-image RF 结果分别记录在 BleHub 的测试报告，不能由
 构建、contract export、单测或 J-Link 返回值推断。
+
+### 可选 DK J-Link 开发工具（macOS，实验性）
+
+SEGGER J-Link 软件由开发者从[官方页面](https://www.segger.com/downloads/jlink/)取得并作为 macOS PKG **显式手工安装**；它不是 Pixi 包，也不通过普通 `setup`、build、test 或 Just 自动安装。当前验证目标是 `com.segger.pkg.JLink` 收据版本 9.80、`/Applications/SEGGER/JLink_V980/JLinkExe` 及该文件的 PKG 所有权。`verify-jlink` 只读检查这些身份，不依赖 Homebrew 安装记录，不刷板：
+
+```text
+pixi run just verify-jlink
+```
+
+这里的 Pixi 只提供项目管理的 Python 和 Just；已安装的 `JLinkExe` 是独立的系统软件，不依赖 Pixi 才能运行。手工安装的 PKG 本身没有经项目记录 SHA-256 复核，因此验证收据和可执行文件**不等于**验证下载文件摘要或 DK 固件/BTP/RF。若将来重新安装，应单独核对官方发布物和许可，不能绕过签名/来源检查。
 
 ## 目录
 

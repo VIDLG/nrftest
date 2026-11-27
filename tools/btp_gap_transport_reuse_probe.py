@@ -5,6 +5,7 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 from uuid import uuid4
 
 from host.nrftest.autopts_adapter import (
@@ -124,7 +125,11 @@ def _write_report(
             (
                 "session 1: register GAP"
                 if initial_mode is ServiceStartupMode.REGISTER
-                else "session 1: attach to an already-resident GAP service"
+                else (
+                    "session 1: attach to an already-resident GAP service"
+                    if initial_mode is ServiceStartupMode.ATTACH
+                    else "session 1: probe GAP and register only if needed"
+                )
             ),
             "session 1: read controller info and start/stop advertising",
             "session 1: close AutoPTS transport without unregistering GAP",
@@ -134,7 +139,14 @@ def _write_report(
         ],
         "lifecycle_boundary": {
             "host_transport_rebuilt_each_cycle": True,
-            "gap_service_registered_by_this_run": initial_mode is ServiceStartupMode.REGISTER,
+            "gap_service_registered_by_this_run": initial_mode is ServiceStartupMode.REGISTER
+            or any(
+                cast(dict[str, object], cycle.get("capabilities", {}))
+                .get("service_actions", {})
+                .get("GAP")
+                == "registered"
+                for cycle in cycles
+            ),
             "gap_service_expected_resident_at_start": initial_mode is ServiceStartupMode.ATTACH,
             "gap_service_unregistered": False,
             "bluetooth_power_disabled": False,
@@ -198,8 +210,12 @@ def run_probe(
         print(
             "Session 1 will register GAP; later sessions will attach without registering it again."
         )
-    else:
+    elif initial_mode is ServiceStartupMode.ATTACH:
         print("Every session will attach to the GAP service left resident by an earlier process.")
+    else:
+        print(
+            "Session 1 will probe GAP and register it only if needed; later sessions will attach."
+        )
     print(
         "No service unregister, Bluetooth power-off, reset, or power-cycle command will be issued."
     )
@@ -244,7 +260,11 @@ def run_probe(
                 socat_path=socat,
             )
             cycle["stage"] = (
-                "register-gap" if startup_mode is ServiceStartupMode.REGISTER else "attach-gap"
+                "register-gap"
+                if startup_mode is ServiceStartupMode.REGISTER
+                else "attach-gap"
+                if startup_mode is ServiceStartupMode.ATTACH
+                else "probe-gap"
             )
             capabilities = session.start(
                 required_services=("CORE", "GAP"),
@@ -255,6 +275,10 @@ def run_probe(
 
             cycle["stage"] = "read-controller-info"
             controller = session.read_controller_info()
+            if not controller.current_settings.get("Powered", False):
+                cycle["stage"] = "restore-powered-state"
+                controller = session.set_powered(True)
+                cycle["startup_reenabled"] = _snapshot_document(controller)
             _require_setting(controller, "Powered", True)
             cycle["controller"] = _snapshot_document(controller)
 
@@ -353,7 +377,7 @@ class ProbeArguments(argparse.Namespace):
     local_name: str = DEFAULT_LOCAL_NAME
     cycles: int = DEFAULT_CYCLES
     settle: float = DEFAULT_SETTLE_SECONDS
-    initial_mode: ServiceStartupMode = ServiceStartupMode.REGISTER
+    initial_mode: ServiceStartupMode = ServiceStartupMode.AUTO
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -373,8 +397,11 @@ def _parser() -> argparse.ArgumentParser:
         "--initial-mode",
         type=ServiceStartupMode,
         choices=tuple(ServiceStartupMode),
-        default=ServiceStartupMode.REGISTER,
-        help="register on a clean boot, or attach to a service left resident by an earlier process",
+        default=ServiceStartupMode.AUTO,
+        help=(
+            "probe and register on a clean boot when needed, or attach to a resident service; "
+            "register/attach remain available for explicit diagnostics"
+        ),
     )
     return parser
 

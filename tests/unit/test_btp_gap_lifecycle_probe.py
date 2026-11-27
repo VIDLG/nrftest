@@ -38,7 +38,8 @@ def test_lifecycle_report_separates_no_reset_inference_from_proof(tmp_path: Path
     document = cast(dict[str, object], json.loads(report.read_text(encoding="utf-8")))
     assert document["completed_cycles"] == 2
     assert document["diagnostic_sequence"] == [
-        "register GAP",
+        "probe, attach, or register GAP as needed",
+        "restore Powered=true at the start of a session when needed",
         "start and stop advertising",
         "BTP GAP SET_POWERED(false)",
         "BTP GAP SET_POWERED(true) in the same session",

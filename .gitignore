@@ -27,6 +27,9 @@ dist/
 # Generated build metadata
 /compile_commands.json
 
+# Vendor documentation is downloaded from the vendor, not redistributed here
+/docs/*.pdf
+
 # Operating-system and shell metadata
 .DS_Store
 Thumbs.db

@@ -33,6 +33,7 @@ socat = ">=1.7.3.2,<2"
 vc14_runtime = ">=14.51.36247,<15"
 
 [pypi-dependencies]
+gitpython = ">=3.1,<4"
 anytree = "*"
 canopen = "*"
 hidapi = "*"

@@ -42,6 +42,8 @@ class ResolvedValue:
 
 FIELD_SPECS = (
     FieldSpec("zephyr_root", "toolchains", "NRFTEST_ZEPHYR_ROOT", "path"),
+    FieldSpec("west_workspace", "toolchains", "NRFTEST_WEST_WORKSPACE", "path"),
+    FieldSpec("source_mode", "toolchains", "NRFTEST_SOURCE_MODE", "text", "development"),
     FieldSpec("ncs_root", "toolchains", "NRFTEST_NCS_ROOT", "path"),
     FieldSpec("zephyr_sdk_root", "toolchains", "NRFTEST_ZEPHYR_SDK_ROOT", "path"),
     FieldSpec("autopts_root", "toolchains", "NRFTEST_AUTOPTS_ROOT", "path"),

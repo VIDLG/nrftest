@@ -6,7 +6,13 @@
 [toolchains]
 # Choose one dedicated upstream root per machine. The Windows E:/dev layout is shown here;
 # macOS/Linux developers should select suitable absolute paths on that machine.
-# zephyr_root = "E:/dev/nrftest-upstream/zephyrproject/zephyr"
+# Canonical clean fork checkout; this is the only Zephyr working tree.
+# zephyr_root = "E:/dev/contrib/zephyr"
+# Generated west workspace. It contains .west/, modules/, build state and a linked
+# zephyr/ manifest worktree sharing objects with zephyr_root.
+# west_workspace = "E:/dev/nrftest-workspaces/zephyr"
+# development reuses dirty contrib/zephyr for local iteration; release requires clean source.
+# source_mode = "development"
 # zephyr_sdk_root = "E:/dev/nrftest-upstream/zephyr-sdk-1.0.1"
 # autopts_root = "E:/dev/nrftest-upstream/auto-pts"
 # ncs_root is optional reference-only state; the active firmware baseline is upstream Zephyr.
@@ -28,15 +34,18 @@
 # Linux example: jlink_library = "/opt/SEGGER/JLink/libjlinkarm.so"
 
 [device]
-# PCA10059 application firmware USB hardware serial (NRFTEST_DEVICE_SERIAL). This identifies
-# the normal Tester application device; it is not the stock bootloader USB serial below.
-# serial = "application-hardware-serial"
+# The host infers the transport from USB identity: PCA10059 stock USB CDC or nRF52840 DK
+# J-Link OB CDC. The build/flash recipe selects the firmware target explicitly.
+# Application/transport serial. PCA10059 uses its firmware USB serial; nRF52840 DK uses the
+# J-Link OB CDC serial, for example 001050252028. Do not use a tty name as this identity.
+# serial = "application-or-jlink-serial"
 # PCA10059 stock bootloader USB serial (NRFTEST_BOOTLOADER_SERIAL). Flashing requires this
 # distinct identity explicitly, and --bootloader-serial may override it for one invocation.
 # bootloader_serial = "bootloader-hardware-serial"
 # The COM/tty name is rediscovered after reset and is not a substitute for either serial.
 # port = "COM11"
-# External SEGGER J-Link hardware serial connected to the PCA10059 SWD pads.
+# External SEGGER J-Link hardware serial. For an nRF52840 DK this is the on-board J-Link
+# OB serial and is required by firmware-flash-dk; it is independent of the CDC tty name.
 # debugger_serial = "123456789"
 
 [paths]

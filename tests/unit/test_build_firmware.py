@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import TypedDict, cast
+from unittest.mock import Mock
 
 import pytest
 from intelhex import IntelHex
@@ -195,6 +196,7 @@ def _build_settings(tmp_path: Path) -> dict[str, ResolvedValue]:
     return {
         "build_dir": ResolvedValue(str(tmp_path / "build"), "test"),
         "zephyr_root": ResolvedValue(str(tmp_path / "zephyr"), "test"),
+        "west_workspace": ResolvedValue(str(tmp_path / "west-workspace"), "test"),
         "zephyr_sdk_root": ResolvedValue(str(tmp_path / "sdk"), "test"),
     }
 
@@ -384,6 +386,9 @@ def _mock_builder(
         "\n".join("config " + name.removeprefix("CONFIG_") for name in symbols), encoding="utf-8"
     )
     write_fault_source_tree(tmp_path / "zephyr")
+    west_workspace = tmp_path / "west-workspace"
+    west_workspace.mkdir()
+    (west_workspace / "zephyr").symlink_to(tmp_path / "zephyr", target_is_directory=True)
     calls: list[tuple[Path, Path | None, dict[str, str]]] = []
 
     def run_build(command: list[str], **_kwargs: object) -> None:
@@ -1137,16 +1142,16 @@ def test_candidate_build_keeps_setup_clean_gate_for_untracked_read_hold(
     (tmp_path / "zephyr/.git").mkdir()
     pins = firmware.load_upstream_pins()
 
-    def capture(command: list[str], *, cwd: Path) -> str:
-        assert cwd == tmp_path / "zephyr"
-        if command == ["git", "remote", "get-url", "origin"]:
-            return pins.zephyr.repository
-        if command == ["git", "rev-parse", "HEAD"]:
-            return pins.zephyr.commit
-        assert command == ["git", "status", "--porcelain=v1", "--untracked-files=all"]
-        return "?? tests/bluetooth/tester/read_hold/main.c"
-
-    monkeypatch.setattr(setup_upstream, "_capture", capture)
+    repository = Mock(
+        origin_url=pins.zephyr.repository,
+        head_sha=pins.zephyr.commit,
+        status_porcelain="?? tests/bluetooth/tester/read_hold/main.c",
+    )
+    monkeypatch.setattr(
+        setup_upstream.GitRepository,
+        "open",
+        staticmethod(lambda path: repository),
+    )
     monkeypatch.setattr(setup_upstream, "_require_commands", lambda: None)
     monkeypatch.setattr(firmware, "verify_upstream", setup_upstream.verify_upstream)
     settings = {

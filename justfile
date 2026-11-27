@@ -78,6 +78,11 @@ setup-firmware-tools: require-local-config
 verify-firmware-tools:
     python -m tools.setup_firmware_tools verify
 
+# Verify the manually installed official SEGGER PKG and its JLinkExe; never install or flash.
+[macos]
+verify-jlink:
+    python -m tools.setup_jlink
+
 # Show managed platform driver/udev provisioning state without changing anything.
 platform-provisioning-status:
     python -m tools.setup_platform_prerequisites status
@@ -140,6 +145,7 @@ firmware-flash-dk manifest package_sha256: require-local-config
 firmware-provision-dk manifest hex_sha256 contract attestation: require-local-config
     python -m tools.provision_dk_firmware --manifest "{{manifest}}" --confirm-sha256 "{{hex_sha256}}" --contract "{{contract}}" --attestation "{{attestation}}"
 
+# Capture installed image identity through BTP without flashing, reset, or RF setup.
 # Validate a Profile contract and print its identity, semantic signature, and source checksum.
 profile-check profile="profiles/blehub-nrf-basic-v1.json":
     python -m tools.profile_check --profile "{{profile}}"

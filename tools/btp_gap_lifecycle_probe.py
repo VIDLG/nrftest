@@ -118,7 +118,8 @@ def _write_report(
         "completed_cycles": sum(cycle.get("outcome") == "pass" for cycle in cycles),
         "settle_seconds": settle_seconds,
         "diagnostic_sequence": [
-            "register GAP",
+            "probe, attach, or register GAP as needed",
+            "restore Powered=true at the start of a session when needed",
             "start and stop advertising",
             "BTP GAP SET_POWERED(false)",
             "BTP GAP SET_POWERED(true) in the same session",
@@ -240,13 +241,17 @@ def run_probe(
             capabilities = session.start(
                 required_services=("CORE", "GAP"),
                 local_name=local_name,
-                service_mode=ServiceStartupMode.REGISTER,
+                service_mode=ServiceStartupMode.AUTO,
             )
             session_started = True
             cycle["capabilities"] = _capability_document(capabilities)
 
             cycle["stage"] = "read-controller-info"
             controller = session.read_controller_info()
+            if not controller.current_settings.get("Powered", False):
+                cycle["stage"] = "restore-powered-state"
+                controller = session.set_powered(True)
+                cycle["startup_reenabled"] = _snapshot_document(controller)
             _require_setting(controller, "Powered", True)
             cycle["controller"] = _snapshot_document(controller)
 
