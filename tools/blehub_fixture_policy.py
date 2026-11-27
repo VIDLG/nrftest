@@ -31,6 +31,7 @@ MULTIFUNCTION_CAPABILITIES = (
     "att-precommit-defer-v2",
     "att-fault-arm-timeout-10000",
     "att-fault-hold-timeout-20000",
+    "advertising-persistent-v1",
 )
 MULTIFUNCTION_SETTINGS = (
     ("CONFIG_BT_TESTING_ATT_FAULT", "y"),
@@ -64,7 +65,7 @@ def validate_blehub_fixture_identity(identity: Mapping[str, object]) -> None:
         [*MULTIFUNCTION_CAPABILITIES, NOTIFICATION_OBSERVATION_CAPABILITY],
     ):
         raise FirmwareImageError(
-            "multifunction-rf capabilities must be the exact ordered eleven, "
+            "multifunction-rf capabilities must be the exact ordered twelve, "
             "optionally followed only by " + NOTIFICATION_OBSERVATION_CAPABILITY
         )
 

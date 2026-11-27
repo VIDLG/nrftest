@@ -6,7 +6,7 @@ checked_at = "2026-11-27"
 
 [zephyr]
 repository = "https://github.com/VIDLG/zephyr.git"
-commit = "15ebe5ad038d39232604ce497fb40a9ac9695183"
+commit = "cd51f1f728cdb689f71c24924fcf073c9e9c0ff6"
 sdk_version = "1.0.1"
 sdk_installer = "west sdk install"
 sdk_gnu_toolchains = ["arm-zephyr-eabi"]
