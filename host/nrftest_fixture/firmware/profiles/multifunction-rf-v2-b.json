@@ -1,0 +1,85 @@
+{
+ "schema_version": 1,
+ "profile_id": "nrf52840-multifunction-v2-b",
+ "notification_value_hex": "ef",
+ "advertising": {
+  "local_name": "RF-Test-B",
+  "require_local_name": false,
+  "service_uuids": [
+   "fd700000-0000-4000-8000-000000000000"
+  ],
+  "manufacturer_data": {
+   "company_id": 89,
+   "payload_hex": "b2eb"
+  },
+  "service_data": {
+   "uuid": "fe00",
+   "payload_hex": "b1eb"
+  }
+ },
+ "services": [
+  {
+   "uuid": "fd700000-0000-4000-8000-000000000000",
+   "primary": true,
+   "advertise": true,
+   "characteristics": [
+    {
+     "role": "read-write",
+     "uuid": "fff10000-0000-4000-8000-000000000000",
+     "properties": [
+      "read",
+      "write",
+      "write_without_response"
+     ],
+     "initial_value_hex": "00"
+    },
+    {
+     "role": "updates",
+     "uuid": "fff20000-0000-4000-8000-000000000000",
+     "properties": [
+      "read",
+      "notify",
+      "indicate"
+     ],
+     "initial_value_hex": "00",
+     "descriptors": [
+      {
+       "uuid": "00002901-0000-1000-8000-00805f9b34fb",
+       "properties": [
+        "read",
+        "write"
+       ],
+       "initial_value_hex": "4576656e7473"
+      }
+     ]
+    },
+    {
+     "role": "indications",
+     "uuid": "fff50000-0000-4000-8000-000000000000",
+     "properties": [
+      "read",
+      "indicate"
+     ],
+     "initial_value_hex": "00"
+    },
+    {
+     "role": "read-only",
+     "uuid": "fff30000-0000-4000-8000-000000000000",
+     "properties": [
+      "read"
+     ],
+     "initial_value_hex": "524541445f31"
+    },
+    {
+     "role": "write-only",
+     "uuid": "fff40000-0000-4000-8000-000000000000",
+     "properties": [
+      "write",
+      "write_without_response"
+     ],
+     "initial_value_hex": "00"
+    }
+   ]
+  }
+ ]
+}

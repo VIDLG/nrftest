@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,22 +18,26 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import cast
 
-from intelhex import IntelHex  # pyright: ignore[reportMissingTypeStubs]
+from intelhex import IntelHex, IntelHexError  # pyright: ignore[reportMissingTypeStubs]
 
+from host.nrftest_fixture import fixture_attestation_wire as wire
+from host.nrftest_fixture.fixture_contract import NOTIFICATION_OBSERVATION_CAPABILITY
+from host.nrftest_fixture.image_identity import (
+    ATTESTATION_CAPABILITY_SLOTS,
+    FirmwareImageError,
+    validate_attestation_envelope,
+    validate_capability_count,
+    validate_image_identity,
+)
 from tools.config import PROJECT_ROOT, ConfigError, ResolvedValue, resolve_current_settings
 from tools.firmware_image import (
-    ATTESTATION_CAPABILITY_SLOTS,
     IMAGE_SETTING_KEYS,
-    NOTIFICATION_OBSERVATION_CAPABILITY,
     REGRESSION_SETTING,
-    FirmwareImageError,
     FirmwareImageRequest,
-    validate_attestation_envelope,
-    validate_image_identity,
     validate_image_settings,
 )
 from tools.setup_host_tools import load_dtc_pin, managed_dtc_path, verify_host_tools
-from tools.setup_upstream import LOCK_PATH, SetupError, load_upstream_pins, verify_upstream
+from tools.setup_upstream import LOCK_PATH, SetupError, load_upstream_pins, verify_firmware_sources
 
 APPLICATION_RELATIVE_PATH = Path("tests/bluetooth/tester")
 SOURCE_AUDIT_SCHEMA = 2
@@ -46,7 +51,7 @@ FAULT_SOURCE_REQUIRED_FILES = frozenset(
         "tests/bluetooth/tester/CMakeLists.txt",
         "tests/bluetooth/tester/Kconfig",
         "tests/bluetooth/tester/src/btp_gatt.c",
-        "tests/bluetooth/tester/src/btp_blehub_attestation.c",
+        "tests/bluetooth/tester/src/btp_fixture_attestation.c",
         "subsys/bluetooth/host/Kconfig",
         "subsys/bluetooth/host/att.c",
         "subsys/bluetooth/host/att_fault.h",
@@ -57,9 +62,10 @@ FAULT_SOURCE_REQUIRED_FILES = frozenset(
         "include/zephyr/bluetooth/l2cap.h",
     }
 )
-ATTESTATION_SLOT_MARKER = b"BLEHUB_ATTESTATION_SHA256_SLOT_V1"
-ATTESTATION_SLOT_LENGTH = 64
+ATTESTATION_SLOT_MARKER = wire.DIGEST_SLOT_MARKER
+ATTESTATION_SLOT_LENGTH = wire.DIGEST_SLOT_LENGTH
 ATTESTATION_ZERO_DIGEST = "0" * ATTESTATION_SLOT_LENGTH
+ARTIFACT_PATHS = ("zephyr/zephyr.elf", "zephyr/zephyr.hex", "zephyr/zephyr.bin")
 
 
 @dataclass(frozen=True)
@@ -348,9 +354,14 @@ def sha256_file(path: Path) -> str:
 def normalized_sha256_file(path: Path, *, expected_embedded_sha256: str | None = None) -> str:
     """Hash the unique self-reference slot, optionally verifying its embedded value."""
     try:
-        image = bytearray(path.read_bytes())
+        content = path.read_bytes()
     except OSError as error:
         raise FirmwareBuildError(f"unable to read {path}: {error}") from error
+    return _normalized_sha256(content, expected_embedded_sha256)
+
+
+def _normalized_sha256(content: bytes, expected_embedded_sha256: str | None) -> str:
+    image = bytearray(content)
     offsets: list[int] = []
     offset = image.find(ATTESTATION_SLOT_MARKER)
     while offset >= 0:
@@ -358,8 +369,7 @@ def normalized_sha256_file(path: Path, *, expected_embedded_sha256: str | None =
         offset = image.find(ATTESTATION_SLOT_MARKER, offset + 1)
     if len(offsets) != 1:
         raise FirmwareBuildError(
-            "firmware attestation digest marker must occur exactly once; "
-            + f"found {len(offsets)} in {path}"
+            "firmware attestation digest marker must occur exactly once; " + f"found {len(offsets)}"
         )
     slot_start = offsets[0] + len(ATTESTATION_SLOT_MARKER)
     slot_end = slot_start + ATTESTATION_SLOT_LENGTH
@@ -379,36 +389,70 @@ def normalized_sha256_file(path: Path, *, expected_embedded_sha256: str | None =
     return hashlib.sha256(image).hexdigest()
 
 
+def _parse_hex(content: bytes, *, strict: bool = False) -> IntelHex:
+    try:
+        stream = io.StringIO(content.decode("ascii"), newline=None)
+        image = IntelHex(stream)
+    except (IntelHexError, ValueError) as error:
+        raise FirmwareBuildError(f"unable to parse generated Intel HEX: {error}") from error
+    # IntelHex stops at the first EOF and also accepts a missing EOF.
+    if strict and (
+        stream.read().strip("\n") or not re.search(rb":00000001[Ff]{2}[\r\n]*\Z", content)
+    ):
+        raise FirmwareBuildError("attested HEX requires a single final EOF record")
+    return image
+
+
+def _attested_image(
+    hex_bytes: bytes, target: FirmwareTarget, expected_digest: str, *, binary: bytes | None = None
+) -> tuple[str, list[tuple[int, int]]]:
+    dk = target.name == NRF52840DK_TARGET.name
+    image = _parse_hex(hex_bytes, strict=dk)
+    segments = cast(list[tuple[int, int]], image.segments())
+    # Check the complete ordered map before filtering or allocating a dense image.
+    if dk:
+        if (
+            not segments
+            or segments[0][0] != target.application_start
+            or segments[-1][1] > target.reserved_start
+        ):
+            raise FirmwareBuildError(
+                "attested DK HEX must start at 0 and fit entirely in internal flash"
+            )
+    else:
+        segments = validate_flash_segments(segments, target)
+    # Zephyr's ARM BIN fills internal alignment holes with erased flash bytes.
+    image.padding = 0xFF
+    data = bytes(image.tobinarray(start=target.application_start, end=segments[-1][1] - 1))
+    if binary is not None and data != binary:
+        raise FirmwareBuildError("flashable HEX does not match the attested BIN bytes")
+    return _normalized_sha256(data, expected_digest), segments
+
+
+def validate_attested_hex_snapshot(hex_bytes: bytes, expected_digest: str) -> None:
+    """Check a final DK HEX against its embedded and recomputed normalized SHA-256."""
+    normalized, _ = _attested_image(hex_bytes, NRF52840DK_TARGET, expected_digest)
+    if normalized != expected_digest:
+        raise FirmwareBuildError("attested HEX normalized image SHA-256 mismatch")
+
+
 def validate_attested_artifacts(
     build_root: Path, target: FirmwareTarget, expected_embedded_sha256: str
 ) -> str:
-    """Bind the verified BIN digest slot to the bytes in the flashable HEX."""
-    binary_path = build_root / "zephyr" / "zephyr.bin"
-    normalized = normalized_sha256_file(
-        binary_path, expected_embedded_sha256=expected_embedded_sha256
-    )
-    try:
-        binary = binary_path.read_bytes()
-        image = IntelHex(str(build_root / "zephyr" / "zephyr.hex"))
-        flash_bytes = bytes(
-            image.tobinarray(
-                start=target.application_start,
-                end=target.application_start + len(binary) - 1,
-            )
-        )
-    except Exception as error:
-        raise FirmwareBuildError(f"unable to compare attested BIN and HEX: {error}") from error
-    if flash_bytes != binary:
-        raise FirmwareBuildError("flashable HEX does not match the attested BIN bytes")
+    """Return the normalized digest, including for the zero-slot first pass."""
+    snapshot = BuildOutputSnapshot(build_root)
+    normalized, _ = snapshot.attested_image(target, expected_embedded_sha256)
+    snapshot.verify_current()
     return normalized
 
 
-def parse_dotconfig(path: Path) -> dict[str, str]:
+def parse_dotconfig(path: Path | bytes) -> dict[str, str]:
     values: dict[str, str] = {}
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as error:
-        raise FirmwareBuildError(f"unable to read generated Kconfig at {path}: {error}") from error
+        content = path if isinstance(path, bytes) else path.read_bytes()
+        lines = content.decode("utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise FirmwareBuildError(f"unable to read generated Kconfig: {error}") from error
     for line in lines:
         if line.startswith("CONFIG_") and "=" in line:
             name, value = line.split("=", maxsplit=1)
@@ -444,8 +488,8 @@ def validate_required_config(
 
 def flash_segments_from_hex(path: Path) -> list[tuple[int, int]]:
     try:
-        image = IntelHex(str(path))
-    except (OSError, ValueError) as error:
+        image = _parse_hex(path.read_bytes())
+    except OSError as error:
         raise FirmwareBuildError(
             f"unable to parse generated Intel HEX at {path}: {error}"
         ) from error
@@ -501,19 +545,81 @@ def _build_environment(
     return environment
 
 
-def _artifact_entry(path: Path, build_root: Path) -> dict[str, object]:
-    return {
-        "path": path.relative_to(build_root).as_posix(),
-        "size": path.stat().st_size,
-        "sha256": sha256_file(path),
-    }
+def _file_version(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+class BuildOutputSnapshot:
+    """Share exact bytes across checks and detect cooperative replacement before publication."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._files: dict[Path, tuple[tuple[int, ...], bytes]] = {}
+
+    def read(self, name: str) -> bytes:
+        path = self.root / name
+        if path in self._files:
+            return self._files[path][1]
+        _reject_linked_output(path)
+        try:
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                raise FirmwareBuildError(f"linked or non-regular build output: {path}")
+            version = _file_version(before)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
+                if _file_version(os.fstat(stream.fileno())) != version:
+                    raise FirmwareBuildError(f"build output changed during snapshot: {path}")
+                content = stream.read()
+                if (
+                    len(content) != before.st_size
+                    or _file_version(os.fstat(stream.fileno())) != version
+                ):
+                    raise FirmwareBuildError(f"build output changed during snapshot: {path}")
+        except OSError as error:
+            raise FirmwareBuildError(f"unable to read build output {path}: {error}") from error
+        self._files[path] = version, content
+        return content
+
+    def verify_current(self) -> None:
+        for path, (version, _) in self._files.items():
+            _reject_linked_output(path)
+            try:
+                if _file_version(path.lstat()) != version:
+                    raise FirmwareBuildError(f"build output changed during snapshot: {path}")
+            except OSError as error:
+                raise FirmwareBuildError(
+                    f"unable to verify build output {path}: {error}"
+                ) from error
+
+    def artifact_entry(self, name: str) -> dict[str, object]:
+        content = self.read(name)
+        return {"path": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+
+    def attested_image(
+        self, target: FirmwareTarget, expected_digest: str
+    ) -> tuple[str, list[tuple[int, int]]]:
+        return _attested_image(
+            self.read("zephyr/zephyr.hex"),
+            target,
+            expected_digest,
+            binary=self.read("zephyr/zephyr.bin"),
+        )
 
 
 def _reject_linked_output(path: Path) -> None:
     """Reject existing linked ancestors/leaves before build or publication writes."""
     absolute = path.absolute()
     for component in (*reversed(absolute.parents), absolute):
-        if component.is_symlink():
+        if component.is_symlink() or component.is_junction():
             raise FirmwareBuildError(f"output path is linked: {component}")
 
 
@@ -522,10 +628,8 @@ def _reject_linked_build_outputs(build_root: Path) -> None:
     # Guard only the fixed files consumed or published by this builder, including ancestors.
     for relative_path in (
         "zephyr/.config",
-        "zephyr/zephyr.elf",
-        "zephyr/zephyr.hex",
-        "zephyr/zephyr.bin",
-        "blehub-attestation.conf",
+        *ARTIFACT_PATHS,
+        "fixture-attestation.conf",
         "nrftest-build-manifest.json",
         "image-declaration.json",
         "rf-profile.json",
@@ -538,9 +642,13 @@ def _reject_linked_build_outputs(build_root: Path) -> None:
 
 def _safe_write(path: Path, content: bytes) -> None:
     _reject_linked_output(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         with os.fdopen(os.open(path, flags, 0o600), "wb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise FirmwareBuildError(f"linked or non-regular build output: {path}")
+            stream.truncate(0)
             stream.write(content)
     except OSError as error:
         raise FirmwareBuildError(f"unable to write firmware output {path}: {error}") from error
@@ -613,7 +721,7 @@ def validate_locked_source_manifest(manifest: Mapping[str, object]) -> None:
 
 def _write_manifest(
     build_root: Path,
-    flash_segments: Sequence[tuple[int, int]],
+    flash_segments: Sequence[tuple[int, int]] | None,
     generated_config: Mapping[str, str],
     target: FirmwareTarget = PCA10059_TARGET,
     *,
@@ -623,16 +731,39 @@ def _write_manifest(
     attestation_profile_sha256: str | None = None,
     image_request: Mapping[str, object] | None = None,
     build_inputs: BuildInputSnapshot | None = None,
+    snapshot: BuildOutputSnapshot | None = None,
 ) -> Path:
     _reject_linked_build_outputs(build_root)
     pins = load_upstream_pins()
-    zephyr_output = build_root / "zephyr"
-    artifacts: list[dict[str, object]] = []
-    for name in ("zephyr.elf", "zephyr.hex", "zephyr.bin"):
-        path = zephyr_output / name
-        if not path.is_file():
-            raise FirmwareBuildError(f"expected build artifact is missing: {path}")
-        artifacts.append(_artifact_entry(path, build_root))
+    if snapshot is None:
+        snapshot = BuildOutputSnapshot(build_root)
+    elif snapshot.root != build_root:
+        raise FirmwareBuildError("build output snapshot belongs to a different build root")
+    artifacts = [snapshot.artifact_entry(name) for name in ARTIFACT_PATHS]
+    if image_request is not None or (
+        target.name == NRF52840DK_TARGET.name and normalized_image_sha256 is not None
+    ):
+        if normalized_image_sha256 is None or attestation_profile is None:
+            raise FirmwareBuildError(
+                "attested build requires a profile and normalized image SHA-256"
+            )
+        if (
+            installed_identity is not None
+            and installed_identity.get("image_sha256") != normalized_image_sha256
+        ):
+            raise FirmwareBuildError("installed identity does not match normalized image SHA-256")
+        actual, segments = snapshot.attested_image(target, normalized_image_sha256)
+        if actual != normalized_image_sha256:
+            raise FirmwareBuildError(
+                "normalized image SHA-256 changed between attestation builds: "
+                + f"{normalized_image_sha256} != {actual}"
+            )
+        if flash_segments is not None and list(flash_segments) != segments:
+            raise FirmwareBuildError("attested HEX flash segments changed before publication")
+        flash_segments = segments
+    elif flash_segments is None:
+        image = _parse_hex(snapshot.read("zephyr/zephyr.hex"))
+        flash_segments = validate_flash_segments(image.segments(), target)
     manifest = {
         "schema_version": 1,
         "image_request": dict(image_request) if image_request is not None else None,
@@ -681,10 +812,12 @@ def _write_manifest(
                 else None,
                 "validated_config": {
                     name: generated_config.get(name, "n")
-                    for name in sorted(parse_dotconfig(build_root / "blehub-attestation.conf"))
+                    for name in sorted(parse_dotconfig(snapshot.read("fixture-attestation.conf")))
                 },
-                "generated_config_path": "blehub-attestation.conf",
-                "generated_config_sha256": sha256_file(build_root / "blehub-attestation.conf"),
+                "generated_config_path": "fixture-attestation.conf",
+                "generated_config_sha256": hashlib.sha256(
+                    snapshot.read("fixture-attestation.conf")
+                ).hexdigest(),
             }
             if attestation_profile is not None and normalized_image_sha256 is not None
             else None
@@ -702,7 +835,9 @@ def _write_manifest(
     if image_request is not None:
         validate_locked_source_manifest(manifest)
     path = build_root / "nrftest-build-manifest.json"
-    _safe_write(path, (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    content = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    snapshot.verify_current()
+    _safe_write(path, content)
     return path
 
 
@@ -746,7 +881,7 @@ def _require_attestation_symbols(
 
 
 def validate_attestation_config(
-    values: Mapping[str, str], rendered_profile: Path, target: FirmwareTarget
+    values: Mapping[str, str], rendered_profile: Path | bytes, target: FirmwareTarget
 ) -> dict[str, object]:
     """Require every profile setting to survive Kconfig resolution before publishing identity."""
     required = parse_dotconfig(rendered_profile)
@@ -767,11 +902,11 @@ def validate_attestation_config(
         for name, value in values.items()
     ):
         raise FirmwareBuildError("obsolete read-hold configuration is not supported by v2")
-    if required.get("CONFIG_BTTESTER_BLEHUB_ATTESTATION") != "y":
+    if required.get("CONFIG_BTTESTER_FIXTURE_ATTESTATION") != "y":
         raise FirmwareBuildError("attestation profile must enable image attestation")
 
     def text(symbol: str) -> str:
-        value = values.get("CONFIG_BTTESTER_BLEHUB_" + symbol)
+        value = values.get("CONFIG_BTTESTER_FIXTURE_" + symbol)
         try:
             decoded = json.loads(value) if value is not None else None
         except json.JSONDecodeError as error:
@@ -803,11 +938,12 @@ def validate_attestation_config(
     ):
         raise FirmwareBuildError("attestation service UUID is not canonical")
     try:
-        count = int(values.get("CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT", ""))
+        count = int(values.get("CONFIG_BTTESTER_FIXTURE_CAPABILITY_COUNT", ""))
+        validate_capability_count(count)
+    except FirmwareImageError as error:
+        raise FirmwareBuildError(str(error)) from error
     except ValueError as error:
         raise FirmwareBuildError("attestation capability count is missing or invalid") from error
-    if not 1 <= count <= ATTESTATION_CAPABILITY_SLOTS:
-        raise FirmwareBuildError("attestation capability count must be between 1 and 16")
     capabilities = [text(f"CAPABILITY_{index}") for index in range(count)]
     observing = values.get("CONFIG_BTTESTER_NOTIFY_OBSERVATION") == "y"
     if (NOTIFICATION_OBSERVATION_CAPABILITY in capabilities) != observing:
@@ -821,7 +957,7 @@ def validate_attestation_config(
         )
     identity["capabilities"] = capabilities
     for index in range(count, ATTESTATION_CAPABILITY_SLOTS):
-        if values.get(f"CONFIG_BTTESTER_BLEHUB_CAPABILITY_{index}") != '""':
+        if values.get(f"CONFIG_BTTESTER_FIXTURE_CAPABILITY_{index}") != '""':
             raise FirmwareBuildError("unused attestation capability slots must be explicitly empty")
     try:
         validate_attestation_envelope(identity)
@@ -857,27 +993,35 @@ def build_firmware(
                 f"unsupported image declaration board: {request.declaration.board}"
             )
         target = matching_targets[0]
-        if target_name is not None and target_by_name(target_name) != target:
-            raise FirmwareBuildError("image declaration board does not match the firmware target")
         build_root = _required_path(settings, "build_dir") / "images" / request.declaration.image_id
     else:
         target = target_by_name(PCA10059_TARGET.name if target_name is None else target_name)
         build_root = _required_path(settings, "build_dir") / target.output_directory
+    # Invalidate the selected candidate even if another output fails preflight.
+    manifest_path = build_root / "nrftest-build-manifest.json"
+    _reject_linked_output(manifest_path)
+    try:
+        manifest_path.unlink(missing_ok=True)
+    except OSError as error:
+        raise FirmwareBuildError(f"unable to invalidate {manifest_path}: {error}") from error
     _reject_linked_build_outputs(build_root)
-    # A failed new attempt must not leave the previous build authorized for flashing.
-    (build_root / "nrftest-build-manifest.json").unlink(missing_ok=True)
+    source_mode = settings.get("source_mode", ResolvedValue("release", "default")).value
+    if source_mode not in {"development", "release"}:
+        raise FirmwareBuildError("source_mode must be development or release")
+    allow_dirty_source = source_mode == "development"
+    if request is not None:
+        if target_name is not None and target_by_name(target_name) != target:
+            raise FirmwareBuildError("image declaration board does not match the firmware target")
+        if allow_dirty_source:
+            raise FirmwareBuildError("declared firmware images require source_mode=release")
     pins = load_upstream_pins()
-    verify_upstream(pins, settings)
+    verify_firmware_sources(pins, settings)
     verify_host_tools(load_dtc_pin(), settings)
 
     zephyr_root = _required_path(settings, "zephyr_root")
     west_workspace = _required_path(settings, "west_workspace")
     workspace_zephyr_root = west_workspace / "zephyr"
     sdk_root = _required_path(settings, "zephyr_sdk_root")
-    source_mode = settings.get("source_mode", ResolvedValue("release", "default")).value
-    if source_mode not in {"development", "release"}:
-        raise FirmwareBuildError("source_mode must be development or release")
-    allow_dirty_source = source_mode == "development"
     upstream_application = workspace_zephyr_root / APPLICATION_RELATIVE_PATH
     for required in (upstream_application, target.config_path, target.overlay_path):
         if not required.exists():
@@ -902,6 +1046,7 @@ def build_firmware(
     generated_profile: Path | None = None
     normalized_image_sha256: str | None = None
     installed_identity: dict[str, object] | None = None
+    snapshot = BuildOutputSnapshot(build_root)
     try:
         extra_config = target.config_path.as_posix()
         if source_text is not None:
@@ -909,7 +1054,7 @@ def build_firmware(
             staging_directory = Path(
                 tempfile.mkdtemp(prefix=f".{build_root.name}-attestation-", dir=build_root.parent)
             )
-            generated_profile = staging_directory / "blehub-attestation.conf"
+            generated_profile = staging_directory / "fixture-attestation.conf"
             _safe_write(generated_profile, source_text.encode("utf-8"))
             extra_config += ";" + generated_profile.as_posix()
         command = [
@@ -947,16 +1092,15 @@ def build_firmware(
             allow_dirty=allow_dirty_source,
         )
         if request is not None and generated_profile is not None:
+            _reject_linked_output(generated_profile)
             validate_attestation_config(
                 parse_dotconfig(build_root / "zephyr" / ".config"), generated_profile, target
             )
             normalized_image_sha256 = validate_attested_artifacts(
                 build_root, target, ATTESTATION_ZERO_DIGEST
             )
-            _safe_write(
-                generated_profile,
-                request.render_attestation_config(normalized_image_sha256).encode("utf-8"),
-            )
+            rendered = request.render_attestation_config(normalized_image_sha256).encode("utf-8")
+            _safe_write(generated_profile, rendered)
             _verify_build_inputs(
                 build_inputs,
                 zephyr_root,
@@ -964,6 +1108,8 @@ def build_firmware(
                 pins.zephyr.commit,
                 allow_dirty=allow_dirty_source,
             )
+            _reject_linked_build_outputs(build_root)
+            _reject_linked_output(generated_profile)
             _run_build(
                 command,
                 cwd=west_workspace,
@@ -977,26 +1123,20 @@ def build_firmware(
                 pins.zephyr.commit,
                 allow_dirty=allow_dirty_source,
             )
-            installed_identity = validate_attestation_config(
-                parse_dotconfig(build_root / "zephyr" / ".config"), generated_profile, target
-            )
-            second_digest = validate_attested_artifacts(build_root, target, normalized_image_sha256)
-            if second_digest != normalized_image_sha256:
-                raise FirmwareBuildError(
-                    "normalized image SHA-256 changed between attestation builds: "
-                    + f"{normalized_image_sha256} != {second_digest}"
-                )
-            normalized_image_sha256 = second_digest
-            _safe_write(build_root / "blehub-attestation.conf", generated_profile.read_bytes())
+            _reject_linked_output(generated_profile)
+            if generated_profile.read_bytes() != rendered:
+                raise FirmwareBuildError("staged attestation config changed during build")
+            _safe_write(build_root / "fixture-attestation.conf", rendered)
     finally:
         if staging_directory is not None:
             shutil.rmtree(staging_directory)
 
-    generated_config = parse_dotconfig(build_root / "zephyr" / ".config")
+    generated_config = parse_dotconfig(snapshot.read("zephyr/.config"))
     validate_required_config(generated_config, target.required_config)
-    all_segments = flash_segments_from_hex(build_root / "zephyr" / "zephyr.hex")
-    flash_segments = validate_flash_segments(all_segments, target)
     if request is not None:
+        installed_identity = validate_attestation_config(
+            generated_config, snapshot.read("fixture-attestation.conf"), target
+        )
         _safe_write(build_root / "image-declaration.json", request.declaration_source.content)
         _safe_write(build_root / "rf-profile.json", request.profile_source.content)
     _verify_build_inputs(
@@ -1006,7 +1146,7 @@ def build_firmware(
         pins.zephyr.commit,
         allow_dirty=allow_dirty_source,
     )
-    verify_upstream(pins, settings)
+    verify_firmware_sources(pins, settings)
     _verify_build_inputs(
         build_inputs,
         zephyr_root,
@@ -1017,7 +1157,7 @@ def build_firmware(
     build_inputs.publish(build_root)
     manifest = _write_manifest(
         build_root,
-        flash_segments,
+        None,
         generated_config,
         target,
         attestation_profile=source_profile,
@@ -1028,6 +1168,7 @@ def build_firmware(
         else None,
         image_request=request.provenance() if request is not None else None,
         build_inputs=build_inputs,
+        snapshot=snapshot,
     )
     print(f"Firmware verified: {build_root / 'zephyr' / 'zephyr.hex'}")
     if normalized_image_sha256 is not None:

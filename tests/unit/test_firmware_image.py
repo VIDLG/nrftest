@@ -1,28 +1,73 @@
 import hashlib
 import json
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from intelhex import IntelHex
 
-from tools.blehub_fixture_policy import (
+from host.nrftest.cli import DEFAULT_PROFILE
+from host.nrftest_fixture.fixture_attestation_wire import DIGEST_SLOT_MARKER
+from host.nrftest_fixture.fixture_contract import (
     MULTIFUNCTION_CAPABILITIES,
-    MULTIFUNCTION_SETTINGS,
-    validate_blehub_fixture_identity,
-    validate_blehub_fixture_request,
-)
-from tools.config import PROJECT_ROOT
-from tools.firmware_image import (
     NOTIFICATION_OBSERVATION_CAPABILITY,
+)
+from host.nrftest_fixture.image_identity import (
+    FirmwareImageError,
+    validate_attestation_envelope,
+    validate_multifunction_fixture_identity,
+)
+from tools.firmware_image import (
     NOTIFICATION_OBSERVATION_SETTINGS,
     REGRESSION_SETTING,
-    FirmwareImageError,
     FirmwareImageRequest,
     ImageDeclaration,
     JsonSource,
-    validate_attestation_envelope,
 )
+from tools.multifunction_fixture_policy import (
+    MULTIFUNCTION_SETTINGS,
+    validate_multifunction_fixture_request,
+)
+from tools.profile_check import profile_document
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    ["tools.firmware_image", "tools.multifunction_fixture_policy", "tools.build_firmware"],
+)
+def test_builder_imports_do_not_load_the_autopts_host(entrypoint: str) -> None:
+    # An already imported host package would hide a cycle during pytest collection.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys, {entrypoint}\nassert 'host.nrftest' not in sys.modules",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=15,
+    )
+
+
+def test_host_import_does_not_load_tools() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys\n"
+            "sys.path.insert(0, '.')\n"
+            "import host.nrftest\n"
+            "loaded = [m for m in sys.modules if m == 'tools' or m.startswith('tools.')]\n"
+            "assert not loaded, loaded",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=15,
+    )
 
 
 def json_object(value: object) -> dict[str, object]:
@@ -57,13 +102,28 @@ def write_fault_source_tree(root: Path) -> None:
             path.write_text(f"synthetic committed source: {name}\n", encoding="utf-8")
 
 
+def write_sparse_dk_image(root: Path) -> str:
+    """Model an ARM alignment gap and explicitly programmed 0xff bytes at both ends."""
+    zero = b"\xffARM" + b"\xff" * 12 + DIGEST_SLOT_MARKER + b"0" * 64 + b"\x00tail\xff"
+    digest = hashlib.sha256(zero).hexdigest()
+    binary = zero.replace(b"0" * 64, digest.encode("ascii"))
+    output = root / "zephyr"
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "zephyr.bin").write_bytes(binary)
+    image = IntelHex()
+    image.frombytes(binary[:4], offset=0)
+    image.frombytes(binary[16:], offset=16)
+    image.write_hex_file(str(output / "zephyr.hex"))
+    return digest
+
+
 def multifunction_document(slot: str = "b") -> dict[str, Any]:
     return {
         "schema_version": 1,
         "image_id": f"nrf-multifunction-rf-v2-{slot}",
         "image_version": "2",
         "board": "nrf52840dk/nrf52840",
-        "profile_id": f"blehub-nrf52840-multifunction-v2-{slot}",
+        "profile_id": f"nrf52840-multifunction-v2-{slot}",
         "fixture_role": "multifunction-rf",
         "capabilities": list(MULTIFUNCTION_CAPABILITIES),
         "settings": dict(MULTIFUNCTION_SETTINGS),
@@ -71,12 +131,21 @@ def multifunction_document(slot: str = "b") -> dict[str, Any]:
 
 
 def multifunction_profile_document(slot: str = "b") -> dict[str, Any]:
-    profile = json.loads((PROJECT_ROOT / "profiles/blehub-nrf-basic-v1.json").read_bytes())
-    profile["profile_id"] = f"blehub-nrf52840-multifunction-v2-{slot}"
-    profile["advertising"]["local_name"] = f"BleHubMultiRfV2DK{slot.upper()}"
+    profile = json.loads(DEFAULT_PROFILE.read_bytes())
+    profile["profile_id"] = f"nrf52840-multifunction-v2-{slot}"
+    profile["advertising"]["local_name"] = f"RF-Test-{slot.upper()}"
     service = profile["services"][0]
     service["uuid"] = f"fd{'6' if slot == 'a' else '7'}00000-0000-4000-8000-000000000000"
     profile["advertising"]["service_uuids"] = [service["uuid"]]
+    roles = {item["role"]: item for item in service["characteristics"]}
+    roles["read-only"]["initial_value_hex"] = b"READ_1".hex()
+    roles["updates"]["descriptors"] = [
+        {
+            "uuid": "00002901-0000-1000-8000-00805f9b34fb",
+            "properties": ["read", "write"],
+            "initial_value_hex": b"Events".hex(),
+        }
+    ]
     service["characteristics"].insert(
         2,
         {
@@ -90,7 +159,7 @@ def multifunction_profile_document(slot: str = "b") -> dict[str, Any]:
 
 
 def caller_owned_documents(*, fault: bool = False) -> tuple[dict[str, object], dict[str, object]]:
-    """Safe non-BleHub input; successful construction is not RF admission."""
+    """Safe generic input outside the multifunction RF family."""
     declaration: dict[str, object] = {
         "schema_version": 1,
         "image_id": "lab-image",
@@ -102,18 +171,18 @@ def caller_owned_documents(*, fault: bool = False) -> tuple[dict[str, object], d
         "settings": {
             "CONFIG_BT_TESTING_ATT_FAULT": "y" if fault else "n",
             "CONFIG_BTTESTER_ATT_FAULT": "y" if fault else "n",
-            "CONFIG_BTTESTER_BLEHUB_ATTESTATION": "y",
+            "CONFIG_BTTESTER_FIXTURE_ATTESTATION": "y",
             "CONFIG_BT_MAX_CONN": "1",
             "CONFIG_BT_EATT": "n",
         },
     }
-    profile = load_json_object(PROJECT_ROOT / "profiles/blehub-nrf-basic-v1.json")
+    profile = load_json_object(DEFAULT_PROFILE)
     profile["profile_id"] = "lab-profile"
     return declaration, profile
 
 
 @pytest.mark.parametrize("fault", [False, True])
-def test_caller_identity_is_buildable_without_blehub_family_admission(
+def test_caller_identity_is_buildable_without_multifunction_admission(
     tmp_path: Path, fault: bool
 ) -> None:
     declaration, profile = caller_owned_documents(fault=fault)
@@ -122,14 +191,14 @@ def test_caller_identity_is_buildable_without_blehub_family_admission(
     _ = profile_path.write_text(json.dumps(profile), encoding="utf-8")
     request = FirmwareImageRequest.load(declaration_path, profile_path)
     rendered = request.render_attestation_config()
-    assert 'CONFIG_BTTESTER_BLEHUB_IMAGE_ID="lab-image"\n' in rendered
-    assert 'CONFIG_BTTESTER_BLEHUB_IMAGE_VERSION="7"\n' in rendered
-    assert 'CONFIG_BTTESTER_BLEHUB_CAPABILITY_0="lab-observation"\n' in rendered
-    assert "CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT=1\n" in rendered
-    assert 'CONFIG_BTTESTER_BLEHUB_CAPABILITY_15=""\n' in rendered
+    assert 'CONFIG_BTTESTER_FIXTURE_IMAGE_ID="lab-image"\n' in rendered
+    assert 'CONFIG_BTTESTER_FIXTURE_IMAGE_VERSION="7"\n' in rendered
+    assert 'CONFIG_BTTESTER_FIXTURE_CAPABILITY_0="lab-observation"\n' in rendered
+    assert "CONFIG_BTTESTER_FIXTURE_CAPABILITY_COUNT=1\n" in rendered
+    assert 'CONFIG_BTTESTER_FIXTURE_CAPABILITY_15=""\n' in rendered
     assert (f"{REGRESSION_SETTING}=n\n" in rendered) is fault
     with pytest.raises(FirmwareImageError, match="image_id"):
-        validate_blehub_fixture_request(request)
+        validate_multifunction_fixture_request(request)
 
 
 @pytest.mark.parametrize(
@@ -138,7 +207,8 @@ def test_caller_identity_is_buildable_without_blehub_family_admission(
         ("image_id", "nrf-multifunction-rf-v1-b"),
         ("image_id", "nrf-multifunction-rf-v2-c"),
         ("image_version", "1"),
-        ("profile_id", "blehub-nrf52840-multifunction-v2-a"),
+        ("profile_id", "nrf52840-multifunction-v2-a"),
+        ("profile_id", "other-nrf52840-multifunction-v2-b"),
         ("board", "nrf52840dongle/nrf52840"),
         ("fixture_role", "normal-rf"),
         ("fixture_role", "diagnostic-watchdog"),
@@ -150,11 +220,46 @@ def test_caller_identity_is_buildable_without_blehub_family_admission(
         ("capabilities", [*MULTIFUNCTION_CAPABILITIES[:-1], "att-write-fault-v1"]),
     ],
 )
-def test_safe_declaration_does_not_relax_exact_blehub_admission(field: str, value: object) -> None:
+def test_safe_declaration_does_not_relax_multifunction_admission(field: str, value: object) -> None:
     document: dict[str, object] = {**multifunction_document(), field: value}
+    if field == "capabilities" and NOTIFICATION_OBSERVATION_CAPABILITY not in cast(
+        list[str], value
+    ):
+        settings = dict(json_object(document["settings"]))
+        for key, _ in NOTIFICATION_OBSERVATION_SETTINGS:
+            settings.pop(key, None)
+        document["settings"] = settings
     _ = ImageDeclaration.from_document(document)
     with pytest.raises(FirmwareImageError):
-        validate_blehub_fixture_identity(document)
+        validate_multifunction_fixture_identity({**document, "local_name": "Lab node"})
+
+
+def test_fixture_check_rejects_crossed_slots_before_reporting_a_profile(tmp_path: Path) -> None:
+    declaration = tmp_path / "image.json"
+    profile = tmp_path / "profile.json"
+    _ = declaration.write_text(json.dumps(multifunction_document("a")), encoding="utf-8")
+    _ = profile.write_text(json.dumps(multifunction_profile_document("b")), encoding="utf-8")
+    with pytest.raises(FirmwareImageError, match="profile_id"):
+        profile_document(profile, declaration)
+
+    crossed = multifunction_profile_document("b")
+    crossed["profile_id"] = multifunction_document("a")["profile_id"]
+    _ = profile.write_text(json.dumps(crossed), encoding="utf-8")
+    with pytest.raises(FirmwareImageError, match="service_uuid"):
+        profile_document(profile, declaration)
+
+
+def test_multifunction_identity_requires_local_name() -> None:
+    with pytest.raises(FirmwareImageError, match="local_name"):
+        validate_multifunction_fixture_identity(multifunction_document())
+
+
+@pytest.mark.parametrize(
+    "name", [None, 7, "", " ", " padded", "line\nbreak", 'bad"name', "é" * 128]
+)
+def test_multifunction_identity_rejects_invalid_local_name(name: object) -> None:
+    with pytest.raises(FirmwareImageError, match="local_name"):
+        validate_multifunction_fixture_identity({**multifunction_document(), "local_name": name})
 
 
 @pytest.mark.parametrize(
@@ -162,12 +267,12 @@ def test_safe_declaration_does_not_relax_exact_blehub_admission(field: str, valu
     [
         ("CONFIG_BT_MAX_CONN", "2"),
         ("CONFIG_BT_EATT", "y"),
-        ("CONFIG_BTTESTER_BLEHUB_ATTESTATION", "n"),
+        ("CONFIG_BTTESTER_FIXTURE_ATTESTATION", "n"),
         ("CONFIG_BT_TESTING_ATT_FAULT", "n"),
         (REGRESSION_SETTING, "y"),
         ("CONFIG_UART_CONSOLE", "y"),
-        ("CONFIG_BTTESTER_BLEHUB_IMAGE_ID", '"injected"'),
-        ("CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT", "17"),
+        ("CONFIG_BTTESTER_FIXTURE_IMAGE_ID", '"injected"'),
+        ("CONFIG_BTTESTER_FIXTURE_CAPABILITY_COUNT", "17"),
         ("CONFIG_BTTESTER_ATT_FAULT\nCONFIG_BT_EATT", "y"),
         ("CONFIG_BTTESTER_ATT_FAULT", "y\nCONFIG_BT_EATT=y"),
         ("CONFIG_BTTESTER_ATT_FAULT", '"y"'),
@@ -210,16 +315,16 @@ def test_generic_declaration_retains_supported_board_and_capability_budgets(
             _ = ImageDeclaration.from_document({**document, "capabilities": invalid})
 
 
-def test_blehub_admission_requires_fault_even_with_exact_family_and_layout(tmp_path: Path) -> None:
+def test_multifunction_admission_requires_exact_settings_layout(tmp_path: Path) -> None:
     document: dict[str, object] = multifunction_document()
     settings = json_object(document["settings"])
-    settings.update({"CONFIG_BT_TESTING_ATT_FAULT": "n", "CONFIG_BTTESTER_ATT_FAULT": "n"})
+    settings[REGRESSION_SETTING] = "n"
     declaration_path, profile_path = tmp_path / "image.json", tmp_path / "profile.json"
     _ = declaration_path.write_text(json.dumps(document), encoding="utf-8")
     _ = profile_path.write_text(json.dumps(multifunction_profile_document()), encoding="utf-8")
     request = FirmwareImageRequest.load(declaration_path, profile_path)
     with pytest.raises(FirmwareImageError, match="settings"):
-        validate_blehub_fixture_request(request)
+        validate_multifunction_fixture_request(request)
 
 
 @pytest.mark.parametrize("slot", ["a", "b"])
@@ -237,10 +342,15 @@ def test_request_snapshots_identity_and_renders_all_sixteen_slots(
     rendered = request.render_attestation_config()
     for setting, value in MULTIFUNCTION_SETTINGS:
         assert rendered.count(f"{setting}={value}\n") == 1
-    assert "CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT=11\n" in rendered
+    validate_multifunction_fixture_request(request)
+    assert f'CONFIG_BTTESTER_FIXTURE_PROFILE_ID="nrf52840-multifunction-v2-{slot}"\n' in rendered
+    assert f'CONFIG_BTTESTER_FIXTURE_LOCAL_NAME="RF-Test-{slot.upper()}"\n' in rendered
+    assert request.profile.characteristic_for_role("read-only").initial_value == b"READ_1"
+    assert "CONFIG_BTTESTER_FIXTURE_CAPABILITY_COUNT=15\n" in rendered
+    assert 'CONFIG_BTTESTER_FIXTURE_CAPABILITY_14="notification-tx-observation-v1"\n' in rendered
     for index in range(16):
-        capability = MULTIFUNCTION_CAPABILITIES[index] if index < 11 else ""
-        assert f'CONFIG_BTTESTER_BLEHUB_CAPABILITY_{index}="{capability}"\n' in rendered
+        capability = MULTIFUNCTION_CAPABILITIES[index] if index < 15 else ""
+        assert f'CONFIG_BTTESTER_FIXTURE_CAPABILITY_{index}="{capability}"\n' in rendered
     assert "CAPABILITY_16=" not in rendered
     assert "READ_HOLD" not in rendered and "att-read-hold" not in rendered
     assert request.render_attestation_config("ab" * 32) == rendered.replace("0" * 64, "ab" * 32)
@@ -288,7 +398,7 @@ def test_settings_are_exact_strings(setting: str, wrong: object) -> None:
         document["settings"].pop(setting)
     else:
         document["settings"][setting] = wrong
-    with pytest.raises(FirmwareImageError, match="settings"):
+    with pytest.raises(FirmwareImageError, match="settings|CONFIG_BTTESTER_NOTIFY_OBSERVATION"):
         ImageDeclaration.from_document(document)
 
 
@@ -322,6 +432,8 @@ def test_image_id_is_a_strict_safe_directory(image_id: str) -> None:
         "two-services",
         "advertisement",
         "name",
+        "missing-name",
+        "wrong-slot-service",
         "roles",
         "initial",
         "unreadable",
@@ -350,6 +462,12 @@ def test_profile_requires_normal_five_roles_without_read_authorization(
         profile["advertising"]["service_uuids"] = []
     elif mutation == "name":
         profile["advertising"]["local_name"] = "bad\nCONFIG_BTTESTER_ATT_FAULT=n"
+    elif mutation == "missing-name":
+        del profile["advertising"]["local_name"]
+    elif mutation == "wrong-slot-service":
+        service_uuid = "fd600000-0000-4000-8000-000000000000"
+        profile["services"][0]["uuid"] = service_uuid
+        profile["advertising"]["service_uuids"] = [service_uuid]
     elif mutation == "roles":
         chars.pop(2)
     elif mutation == "initial":
@@ -370,12 +488,13 @@ def test_profile_requires_normal_five_roles_without_read_authorization(
     declaration_path, profile_path = tmp_path / "image.json", tmp_path / "profile.json"
     declaration_path.write_text(json.dumps(multifunction_document()), encoding="utf-8")
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
-    if mutation in {"false", "missing"}:
-        validate_blehub_fixture_request(FirmwareImageRequest.load(declaration_path, profile_path))
+    if mutation == "missing":
+        request = FirmwareImageRequest.load(declaration_path, profile_path)
+        validate_multifunction_fixture_request(request)
     else:
         with pytest.raises(FirmwareImageError):
             request = FirmwareImageRequest.load(declaration_path, profile_path)
-            validate_blehub_fixture_request(request)
+            validate_multifunction_fixture_request(request)
 
 
 @pytest.mark.parametrize("slot", ["a", "b"])
@@ -385,16 +504,14 @@ def test_notification_observation_request_is_exact_and_preserves_notify_multiple
     document = multifunction_document(slot)
     capability = NOTIFICATION_OBSERVATION_CAPABILITY
     assert capability == "notification-tx-observation-v1" and len(capability.encode()) == 30
-    document["capabilities"].append(capability)
-    document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
     declaration, profile = tmp_path / "image.json", tmp_path / "profile.json"
     declaration.write_text(json.dumps(document), encoding="utf-8")
     profile.write_text(json.dumps(multifunction_profile_document(slot)), encoding="utf-8")
     request = FirmwareImageRequest.load(declaration, profile)
-    validate_blehub_fixture_request(request)
+    validate_multifunction_fixture_request(request)
     rendered = request.render_attestation_config()
-    assert "CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT=12\n" in rendered
-    assert f'CONFIG_BTTESTER_BLEHUB_CAPABILITY_11="{capability}"\n' in rendered
+    assert "CONFIG_BTTESTER_FIXTURE_CAPABILITY_COUNT=15\n" in rendered
+    assert f'CONFIG_BTTESTER_FIXTURE_CAPABILITY_14="{capability}"\n' in rendered
     for key, value in NOTIFICATION_OBSERVATION_SETTINGS:
         assert f"{key}={value}\n" in rendered
     assert "CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER=" not in rendered
@@ -403,43 +520,26 @@ def test_notification_observation_request_is_exact_and_preserves_notify_multiple
         <= 1019
     )
 
-    for observed in (False, True):
-        base = multifunction_document(slot)
-        if observed:
-            base["capabilities"].append(capability)
-            base["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
-        # Safe generic switches cannot silently widen named RF admission.
-        for key, value in (
-            (REGRESSION_SETTING, "n"),
-            ("CONFIG_BTTESTER_NOTIFY_OBSERVATION", "n"),
-            ("CONFIG_BT_GATT_NOTIFY_MULTIPLE", "y"),
-            ("CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS", "1"),
-        ):
-            settings = {**base["settings"], key: value}
-            if settings == base["settings"] or (not observed and key == REGRESSION_SETTING):
-                continue
-            declaration.write_text(json.dumps({**base, "settings": settings}), encoding="utf-8")
-            with pytest.raises(FirmwareImageError):
-                validate_blehub_fixture_request(FirmwareImageRequest.load(declaration, profile))
+    # Safe generic switches cannot silently alter or widen named RF admission.
+    base = multifunction_document(slot)
+    for key, value in (
+        (REGRESSION_SETTING, "n"),
+        ("CONFIG_BTTESTER_NOTIFY_OBSERVATION", "n"),
+        ("CONFIG_BT_GATT_NOTIFY_MULTIPLE", "n"),
+        ("CONFIG_BT_GATT_NOTIFY_MULTIPLE_FLUSH_MS", "0"),
+    ):
+        settings = {**base["settings"], key: value}
+        declaration.write_text(json.dumps({**base, "settings": settings}), encoding="utf-8")
+        with pytest.raises(FirmwareImageError):
+            request = FirmwareImageRequest.load(declaration, profile)
+            validate_multifunction_fixture_request(request)
 
 
 @pytest.mark.parametrize(
     "capabilities",
     [
-        [
-            *MULTIFUNCTION_CAPABILITIES[:index],
-            NOTIFICATION_OBSERVATION_CAPABILITY,
-            *MULTIFUNCTION_CAPABILITIES[index:],
-        ]
-        for index in range(len(MULTIFUNCTION_CAPABILITIES))
-    ]
-    + [
-        [*MULTIFUNCTION_CAPABILITIES, NOTIFICATION_OBSERVATION_CAPABILITY, extra]
-        for extra in (
-            "unknown",
-            "notification-tx-observation-v2",
-            "notification-tx-observation-v1x",
-        )
+        list(MULTIFUNCTION_CAPABILITIES[:-1]),
+        [*MULTIFUNCTION_CAPABILITIES, "extra-cap"],
     ]
     + [
         [
@@ -447,14 +547,21 @@ def test_notification_observation_request_is_exact_and_preserves_notify_multiple
             MULTIFUNCTION_CAPABILITIES[index + 1],
             MULTIFUNCTION_CAPABILITIES[index],
             *MULTIFUNCTION_CAPABILITIES[index + 2 :],
-            NOTIFICATION_OBSERVATION_CAPABILITY,
         ]
         for index in range(len(MULTIFUNCTION_CAPABILITIES) - 1)
+    ]
+    + [
+        [*MULTIFUNCTION_CAPABILITIES[:-1], extra]
+        for extra in (
+            "unknown",
+            "notification-tx-observation-v2",
+            "notification-tx-observation-v1x",
+        )
     ],
 )
 def test_observer_does_not_admit_reordering_or_unknown_supersets(capabilities: list[str]) -> None:
-    with pytest.raises(FirmwareImageError, match="exact ordered eleven"):
-        validate_blehub_fixture_identity({**multifunction_document(), "capabilities": capabilities})
+    with pytest.raises(FirmwareImageError, match="exact unified ordered set"):
+        validate_multifunction_fixture_identity({**envelope(), "capabilities": capabilities})
 
 
 @pytest.mark.parametrize("capability", [False, True])
@@ -463,10 +570,13 @@ def test_notification_capability_must_match_requested_config(
     capability: bool, enabled: bool
 ) -> None:
     document = multifunction_document()
-    if capability:
-        document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
-    if enabled:
-        document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+    if not capability:
+        document["capabilities"] = [
+            cap for cap in document["capabilities"] if cap != NOTIFICATION_OBSERVATION_CAPABILITY
+        ]
+    if not enabled:
+        for key, _ in NOTIFICATION_OBSERVATION_SETTINGS:
+            document["settings"].pop(key, None)
     if capability != enabled:
         with pytest.raises(FirmwareImageError, match="capability must match"):
             ImageDeclaration.from_document(document)
@@ -489,8 +599,6 @@ def test_notification_capability_must_match_requested_config(
 )
 def test_observation_settings_remain_bounded(key: str, value: object) -> None:
     document = multifunction_document()
-    document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
-    document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
     if value is None:
         document["settings"].pop(key)
     else:
@@ -501,8 +609,6 @@ def test_observation_settings_remain_bounded(key: str, value: object) -> None:
 
 def test_observer_requires_existing_fault_safety() -> None:
     document = multifunction_document()
-    document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
-    document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
     document["settings"].update(
         {"CONFIG_BT_TESTING_ATT_FAULT": "n", "CONFIG_BTTESTER_ATT_FAULT": "n"}
     )
@@ -570,7 +676,8 @@ def test_request_rejects_aggregate_text_overflow_before_rendering(tmp_path: Path
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
     request = FirmwareImageRequest.load(declaration_path, profile_path)
     assert (
-        f'CONFIG_BTTESTER_BLEHUB_LOCAL_NAME="{local_name}"\n' in request.render_attestation_config()
+        f'CONFIG_BTTESTER_FIXTURE_LOCAL_NAME="{local_name}"\n'
+        in request.render_attestation_config()
     )
     profile["advertising"]["local_name"] += "x"
     profile_path.write_text(json.dumps(profile), encoding="utf-8")

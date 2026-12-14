@@ -12,7 +12,6 @@ def test_configuration_precedence_and_relative_paths(tmp_path: Path) -> None:
         "toolchains": {
             "zephyr_root": "local/zephyr",
             "west_workspace": "local/west-workspace",
-            "autopts_root": "local/auto-pts",
         },
         "tools": {"jlink_library": "local/JLinkARM.dll"},
         "device": {
@@ -37,8 +36,8 @@ def test_configuration_precedence_and_relative_paths(tmp_path: Path) -> None:
     assert settings["zephyr_root"].source == "cli"
     assert settings["west_workspace"].value == str((tmp_path / "local/west-workspace").resolve())
     assert settings["west_workspace"].source == "local:toolchains.west_workspace"
-    assert settings["autopts_root"].value == str((tmp_path / "local/auto-pts").resolve())
-    assert settings["autopts_root"].source == "local:toolchains.autopts_root"
+    assert "autopts_root" not in settings
+    assert "socat" not in settings
     assert settings["device_serial"].value == "environment-application-serial"
     assert settings["device_serial"].source == "env:NRFTEST_DEVICE_SERIAL"
     assert settings["bootloader_serial"].value == "environment-bootloader-serial"
@@ -72,7 +71,6 @@ def test_install_paths_remain_unset_without_machine_configuration(tmp_path: Path
         "zephyr_root",
         "west_workspace",
         "zephyr_sdk_root",
-        "autopts_root",
         "host_tools_root",
         "jlink_library",
         "device_serial",

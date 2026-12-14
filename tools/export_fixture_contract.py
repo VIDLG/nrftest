@@ -1,4 +1,4 @@
-"""Export a BleHub-admitted expected fixture identity, never installed-device proof."""
+"""Export the expected build identity for a multifunction RF fixture."""
 
 from __future__ import annotations
 
@@ -12,22 +12,20 @@ import zipfile
 from pathlib import Path
 from typing import cast
 
-from tools.blehub_fixture_policy import validate_blehub_fixture_request
 from tools.build_firmware import (
+    ARTIFACT_PATHS,
     NRF52840DK_TARGET,
     SOURCE_AUDIT_SCHEMA,
+    BuildOutputSnapshot,
     FirmwareBuildError,
-    flash_segments_from_hex,
     parse_dotconfig,
     validate_attestation_config,
-    validate_attested_artifacts,
-    validate_flash_segments,
     validate_locked_source_manifest,
     validate_required_config,
 )
 from tools.firmware_image import FirmwareImageError, FirmwareImageRequest, JsonSource
+from tools.multifunction_fixture_policy import validate_multifunction_fixture_request
 
-ARTIFACT_PATHS = ("zephyr/zephyr.elf", "zephyr/zephyr.hex", "zephyr/zephyr.bin")
 PROOF = "expected-build-identity; installed-proof=none"
 
 
@@ -37,15 +35,8 @@ class FixtureContractError(ValueError):
 
 def _reject_links(path: Path) -> None:
     for component in (*reversed(path.absolute().parents), path.absolute()):
-        if component.is_symlink():
+        if component.is_symlink() or component.is_junction():
             raise FixtureContractError(f"linked path is not allowed: {component}")
-
-
-def _read_bytes(path: Path) -> bytes:
-    _reject_links(path)
-    if not path.is_file():
-        raise FixtureContractError(f"required file is missing: {path}")
-    return path.read_bytes()
 
 
 def _object(value: object, description: str) -> dict[str, object]:
@@ -76,7 +67,7 @@ def _digest(value: object) -> str:
 
 
 def _validate_source(
-    recorded: object, source: JsonSource, build_root: Path, snapshot_name: str
+    recorded: object, source: JsonSource, outputs: BuildOutputSnapshot, snapshot_name: str
 ) -> dict[str, object]:
     provenance = _object(recorded, snapshot_name + " provenance")
     if set(provenance) != {"source_path", "sha256", "snapshot_path", "size"}:
@@ -88,20 +79,25 @@ def _validate_source(
         provenance["sha256"], hashlib.sha256(source.content).hexdigest(), snapshot_name + " SHA-256"
     )
     _expect(provenance["size"], len(source.content), snapshot_name + " size")
-    _expect(_read_bytes(build_root / snapshot_name), source.content, snapshot_name + " bytes")
+    _expect(outputs.read(snapshot_name), source.content, snapshot_name + " bytes")
     return provenance
 
 
-def _validate_tester_source_audit(manifest: dict[str, object], build_root: Path) -> None:
+def _validate_tester_source_audit(
+    manifest: dict[str, object], outputs: BuildOutputSnapshot
+) -> None:
     validate_locked_source_manifest(manifest)
     zephyr = _object(manifest.get("zephyr"), "Zephyr provenance")
     audit = _object(zephyr["source_audit"], "Tester source audit")
     _expect(audit.get("snapshot_path"), "tester-source-snapshot.json", "Tester snapshot path")
-    content = _read_bytes(build_root / "tester-source-snapshot.json")
+    content = outputs.read("tester-source-snapshot.json")
     _expect(
         audit.get("snapshot_sha256"), hashlib.sha256(content).hexdigest(), "Tester snapshot SHA-256"
     )
-    snapshot = _load_object(build_root / "tester-source-snapshot.json")
+    snapshot = _object(
+        JsonSource(outputs.root / "tester-source-snapshot.json", content).document(),
+        "Tester snapshot",
+    )
     _expect(
         snapshot,
         {
@@ -129,7 +125,7 @@ def _validate_tester_source_audit(manifest: dict[str, object], build_root: Path)
     )
     source_archive = _object(snapshot.get("source_archive"), "Tester source archive")
     _expect(source_archive.get("snapshot_path"), "tester-source-inputs.zip", "Tester archive path")
-    archive_bytes = _read_bytes(build_root / "tester-source-inputs.zip")
+    archive_bytes = outputs.read("tester-source-inputs.zip")
     _expect(
         source_archive.get("sha256"),
         hashlib.sha256(archive_bytes).hexdigest(),
@@ -157,28 +153,32 @@ def _validate_tester_source_audit(manifest: dict[str, object], build_root: Path)
         raise FixtureContractError(f"invalid Tester source archive: {error}") from error
     patch = _object(snapshot.get("local_changes"), "Tester local changes")
     _expect(patch.get("snapshot_path"), "tester-local-changes.patch", "Tester patch path")
-    patch_bytes = _read_bytes(build_root / "tester-local-changes.patch")
+    patch_bytes = outputs.read("tester-local-changes.patch")
     _expect(patch.get("sha256"), hashlib.sha256(patch_bytes).hexdigest(), "Tester patch SHA-256")
     _expect(patch.get("size"), len(patch_bytes), "Tester patch size")
     _expect(patch_bytes, b"", "Tester clean source patch")
 
 
 def expected_fixture_contract(
-    manifest_path: Path, image_declaration_path: Path, rf_profile_path: Path
+    manifest_path: Path,
+    image_declaration_path: Path,
+    rf_profile_path: Path,
 ) -> dict[str, object]:
     """Validate formal request, snapshots, resolved config and actual artifacts before export."""
     _reject_links(image_declaration_path)
     _reject_links(rf_profile_path)
     request = FirmwareImageRequest.load(image_declaration_path, rf_profile_path)
-    validate_blehub_fixture_request(request)
-    manifest = _load_object(manifest_path)
-    build_root = manifest_path.parent
+    validate_multifunction_fixture_request(request)
+    snapshot = BuildOutputSnapshot(manifest_path.parent)
+    manifest = _object(
+        JsonSource(manifest_path, snapshot.read(manifest_path.name)).document(), str(manifest_path)
+    )
     target = NRF52840DK_TARGET
     _expect(manifest.get("schema_version"), 1, "manifest schema_version")
     _expect(manifest.get("target"), target.name, "manifest target")
     _expect(manifest.get("board"), target.board, "manifest board")
     _expect(request.declaration.board, target.board, "selected declaration board")
-    _validate_tester_source_audit(manifest, build_root)
+    _validate_tester_source_audit(manifest, snapshot)
 
     recorded_request = _object(manifest.get("image_request"), "formal image_request")
     selected_request = request.provenance()
@@ -188,11 +188,11 @@ def expected_fixture_contract(
     _validate_source(
         recorded_request["declaration"],
         request.declaration_source,
-        build_root,
+        snapshot,
         "image-declaration.json",
     )
     profile_provenance = _validate_source(
-        recorded_request["rf_profile"], request.profile_source, build_root, "rf-profile.json"
+        recorded_request["rf_profile"], request.profile_source, snapshot, "rf-profile.json"
     )
 
     attestation = _object(manifest.get("attestation"), "manifest attestation")
@@ -206,10 +206,11 @@ def expected_fixture_contract(
         "attestation profile path",
     )
     _expect(
-        attestation.get("generated_config_path"), "blehub-attestation.conf", "generated config path"
+        attestation.get("generated_config_path"),
+        "fixture-attestation.conf",
+        "generated config path",
     )
-    generated_path = build_root / "blehub-attestation.conf"
-    generated_bytes = _read_bytes(generated_path)
+    generated_bytes = snapshot.read("fixture-attestation.conf")
     _expect(
         attestation.get("generated_config_sha256"),
         hashlib.sha256(generated_bytes).hexdigest(),
@@ -220,12 +221,10 @@ def expected_fixture_contract(
         request.render_attestation_config(digest).encode("utf-8"),
         "selected request generated config",
     )
-    config_path = build_root / "zephyr" / ".config"
-    _read_bytes(config_path)
-    resolved = parse_dotconfig(config_path)
+    resolved = parse_dotconfig(snapshot.read("zephyr/.config"))
     validate_required_config(resolved, target.required_config)
     validate_required_config(resolved, dict(request.declaration.settings))
-    identity = validate_attestation_config(resolved, generated_path, target)
+    identity = validate_attestation_config(resolved, generated_bytes, target)
     _expect(
         manifest.get("validated_config"),
         {name: resolved.get(name, "n") for name in target.required_config},
@@ -233,7 +232,7 @@ def expected_fixture_contract(
     )
     _expect(
         attestation.get("validated_config"),
-        {name: resolved.get(name, "n") for name in parse_dotconfig(generated_path)},
+        {name: resolved.get(name, "n") for name in parse_dotconfig(generated_bytes)},
         "attestation validated_config",
     )
 
@@ -247,17 +246,9 @@ def expected_fixture_contract(
         if not isinstance(name, str) or name not in ARTIFACT_PATHS or name in seen:
             raise FixtureContractError("artifact path is not a unique fixed ELF/HEX/BIN path")
         seen.add(name)
-        content = _read_bytes(build_root / name)
-        _expect(
-            entry,
-            {"path": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()},
-            name + " artifact hash/size",
-        )
-    actual_digest = validate_attested_artifacts(build_root, target, digest)
+        _expect(entry, snapshot.artifact_entry(name), name + " artifact hash/size")
+    actual_digest, segments = snapshot.attested_image(target, digest)
     _expect(actual_digest, digest, "actual normalized image SHA-256")
-    segments = validate_flash_segments(
-        flash_segments_from_hex(build_root / "zephyr/zephyr.hex"), target
-    )
     _expect(
         manifest.get("nrf52840_flash_segments"),
         [{"start": f"0x{start:x}", "end_exclusive": f"0x{end:x}"} for start, end in segments],
@@ -277,6 +268,7 @@ def expected_fixture_contract(
     }
     _expect(identity, expected_identity, "resolved build identity")
     _expect(attestation.get("installed_identity"), expected_identity, "manifest installed_identity")
+    snapshot.verify_current()
     return {**expected_identity, "fixture_role": request.declaration.fixture_role}
 
 

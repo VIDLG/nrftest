@@ -1,20 +1,13 @@
-# 固定 nrftest 使用的 Zephyr、Zephyr SDK 和 AutoPTS 上游版本、来源及许可证证据。
+# 固定 nrftest 使用的 Zephyr 和 Zephyr SDK 上游版本、来源及许可证证据。
 # tools/setup_upstream.py 使用这些固定值安装和验证源码；本机安装路径由 nrftest.local.toml 提供。
 
 schema_version = 1
-checked_at = "2026-12-06"
+checked_at = "2026-12-15"
 
 [zephyr]
 repository = "https://github.com/VIDLG/zephyr.git"
-commit = "59455455dbfc9211259b0763a04ebc1c637d04bd"
+commit = "2b54f0f750242d2e24d312f08dfabe3386b383b8"
 sdk_version = "1.0.1"
 sdk_installer = "west sdk install"
 sdk_gnu_toolchains = ["arm-zephyr-eabi"]
 license = "Apache-2.0"
-
-[autopts]
-repository = "https://github.com/VIDLG/auto-pts.git"
-branch = "master"
-commit = "83ac7d28e480c0cb6a36eeb6f5bc00ea28daae47"
-license = "GPL-2.0"
-btp_compatibility = "unverified; requires the Phase 0 direct probe"

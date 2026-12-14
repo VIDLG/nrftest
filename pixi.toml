@@ -23,11 +23,9 @@ ruff = ">=0.11,<1"
 
 [target.osx-arm64.dependencies]
 dtc = ">=1.7,<2"
-socat = ">=1.7.3.2,<2"
 
 [target.linux-64.dependencies]
 dtc = ">=1.7,<2"
-socat = ">=1.7.3.2,<2"
 
 [target.win-64.dependencies]
 vc14_runtime = ">=14.51.36247,<15"

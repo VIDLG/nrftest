@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from tools import setup_upstream
+from tools.config import ResolvedValue
 from tools.setup_upstream import LOCK_PATH, ZephyrPin, load_upstream_pins
 
 
@@ -14,7 +15,7 @@ def test_upstream_lock_uses_repository_and_full_commits() -> None:
     assert pins.zephyr.commit == pins.zephyr.commit.lower()
     assert pins.zephyr.sdk_version == "1.0.1"
     assert pins.zephyr.sdk_gnu_toolchains == ("arm-zephyr-eabi",)
-    assert len(pins.autopts.commit) == 40
+    assert not hasattr(pins, "autopts")
 
 
 def test_zephyr_tag_is_not_required(tmp_path: Path) -> None:
@@ -27,9 +28,6 @@ def test_zephyr_tag_is_not_required(tmp_path: Path) -> None:
         commit = "0123456789abcdef0123456789abcdef01234567"
         sdk_version = "1.0.1"
         sdk_gnu_toolchains = ["arm-zephyr-eabi"]
-        [autopts]
-        repository = "https://github.com/auto-pts/auto-pts.git"
-        commit = "fedcba9876543210fedcba9876543210fedcba98"
         """,
         encoding="utf-8",
     )
@@ -168,8 +166,6 @@ def test_old_completion_marker_is_not_treated_as_ready(
 def test_setup_and_verify_have_no_dirty_source_allowlist(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, status: str
 ) -> None:
-    from tools.config import ResolvedValue
-
     root = tmp_path / "zephyr"
     workspace = tmp_path / "workspace"
     (root / ".git").mkdir(parents=True)
@@ -196,12 +192,45 @@ def test_setup_and_verify_have_no_dirty_source_allowlist(
                 {
                     "zephyr_root": ResolvedValue(str(root), "test"),
                     "west_workspace": ResolvedValue(str(workspace), "test"),
-                    "autopts_root": ResolvedValue(str(tmp_path / "autopts"), "test"),
                     "zephyr_sdk_root": ResolvedValue(str(tmp_path / "sdk"), "test"),
                 },
             )
     assert writes == []
     assert marker.read_bytes() == original_marker
+
+
+def test_verify_upstream_checks_zephyr_and_sdk_without_autopts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pins = load_upstream_pins()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / setup_upstream.SOURCES_READY_MARKER).write_text(
+        f"zephyr={pins.zephyr.commit}\n", encoding="utf-8"
+    )
+    zephyr = _FakeRepository(origin=pins.zephyr.repository, head=pins.zephyr.commit)
+    checkouts = {
+        tmp_path / "zephyr": zephyr,
+        workspace / "zephyr": zephyr,
+    }
+    monkeypatch.setattr(setup_upstream.GitRepository, "open", staticmethod(checkouts.__getitem__))
+    monkeypatch.setattr(setup_upstream, "_require_commands", lambda: None)
+    monkeypatch.setattr(setup_upstream, "_validate_west_modules", lambda root: 3)
+    sdk_checks: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        setup_upstream, "_validate_sdk", lambda path, version: sdk_checks.append((path, version))
+    )
+    firmware = {
+        "zephyr_root": ResolvedValue(str(tmp_path / "zephyr"), "test"),
+        "west_workspace": ResolvedValue(str(workspace), "test"),
+        "zephyr_sdk_root": ResolvedValue(str(tmp_path / "sdk"), "test"),
+    }
+    assert setup_upstream.verify_firmware_sources(pins, firmware) == 3
+    assert sdk_checks == [(tmp_path / "sdk", pins.zephyr.sdk_version)]
+    setup_upstream.verify_upstream(pins, firmware)
+    zephyr.status_porcelain = " M Kconfig"
+    with pytest.raises(setup_upstream.SetupError, match="Zephyr checkout contains local changes"):
+        setup_upstream.verify_upstream(pins, firmware)
 
 
 @pytest.mark.parametrize("name", ["manifest", "zephyr", "hal_nordic"])

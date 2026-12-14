@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import re
 import stat
 import sys
-from collections.abc import Generator, Mapping
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator, Mapping
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,15 +15,120 @@ from tempfile import TemporaryDirectory
 from typing import cast
 from uuid import uuid4
 
-from host.nrftest.resource_lease import DeviceLease, ResourceLeaseError, canonical_identity
+from host.nrftest.cli import HostCliError
 from host.nrftest.target_reset import PyLinkFirmwareProgrammer, TargetResetError
 from host.nrftest.telemetry import TelemetryError, write_json_report
-from tools.build_firmware import NRF52840DK_TARGET
+from host.nrftest_fixture.resource_lease import (
+    DeviceLease,
+    ResourceLeaseError,
+    canonical_identity,
+    owned_lease,
+)
+from tools.build_firmware import (
+    NRF52840DK_TARGET,
+    FirmwareBuildError,
+    validate_attested_hex_snapshot,
+)
 from tools.config import ConfigError, ResolvedValue, resolve_current_settings
+from tools.firmware_image import FirmwareImageError, JsonSource
 
 
 class DkFlashError(RuntimeError):
     """Raised when a validated DK image cannot be flashed safely."""
+
+    def __init__(self, message: str, *, attempt: DkAttempt | None = None) -> None:
+        super().__init__(message)
+        self.attempt = attempt
+
+
+class DkAttempt:
+    """Keep the operation failure and each owned resource's cleanup failure distinct."""
+
+    def __init__(self, phase: str) -> None:
+        self.phase = phase
+        self.error: BaseException | None = None
+        self._failures: list[BaseException] = []
+        self.primary_detail: str | None = None
+        self._cleanup_details: list[str] = []
+        self._resources = ExitStack()
+
+    @property
+    def cleanup_detail(self) -> str | None:
+        return "; ".join(self._cleanup_details) or None
+
+    @property
+    def detail(self) -> str | None:
+        if isinstance(self.error, BaseExceptionGroup):
+            return "; ".join(item for item in (self.primary_detail, self.cleanup_detail) if item)
+        return str(self.error) if self.error is not None else None
+
+    def _record_details(self, error: BaseException) -> None:
+        if isinstance(error, HostCliError) and error.__cause__ is not None:
+            self._record_details(error.__cause__)
+            return
+        if isinstance(error, DkFlashError) and error.attempt is not None:
+            self.primary_detail = error.attempt.primary_detail
+            self._cleanup_details.extend(error.attempt._cleanup_details)
+            return
+        # Owners annotate individual cleanup failures before grouping them with the primary.
+        for note in getattr(error, "__notes__", ()):
+            if note.startswith("cleanup: "):
+                self._cleanup_details.append(f"{note}: {type(error).__name__}: {error}")
+                return
+        if isinstance(error, BaseExceptionGroup):
+            for item in error.exceptions:
+                self._record_details(item)
+            return
+        detail = f"{type(error).__name__}: {error}"
+        self.primary_detail = "; ".join(item for item in (self.primary_detail, detail) if item)
+
+    def propagate_interruption(self) -> None:
+        """After local reporting, propagate interruptions with all independent failures."""
+        if any(not isinstance(error, Exception) for error in self._failures):
+            if len(self._failures) == 1:
+                raise self._failures[0]
+            raise BaseExceptionGroup("DK operation interrupted", self._failures) from None
+
+    @contextmanager
+    def reporting(self) -> Generator[None]:
+        try:
+            yield
+        except BaseException as error:
+            if self._failures:
+                raise BaseExceptionGroup(
+                    "DK operation and reporting failed", [*self._failures, error]
+                ) from None
+            raise
+
+    @contextmanager
+    def run(self) -> Generator[None]:
+        with self._resources:
+            try:
+                yield
+            except BaseException as error:  # noqa: BLE001 - rethrow interruptions after release
+                self.error = error
+                self._failures.append(error)
+                self._record_details(error)
+        if self.error is None:
+            self.phase = "complete"
+
+    def enter[T](self, manager: AbstractContextManager[T], cleanup_phase: str) -> T:
+        # run() captures the body error first. Each guard then sees only the exit
+        # of the resource immediately above it, even if several exits fail.
+        self._resources.enter_context(self._cleanup(cleanup_phase))
+        return self._resources.enter_context(manager)
+
+    @contextmanager
+    def _cleanup(self, phase: str) -> Generator[None]:
+        try:
+            yield
+        except BaseException as error:  # noqa: BLE001 - collect all independent close failures
+            error.add_note(f"cleanup: {phase}")
+            self._failures.append(error)
+            if self.error is None:
+                self.error = error
+                self.phase = phase
+            self._cleanup_details.append(f"{type(error).__name__}: {error}")
 
 
 def _required_path(settings: Mapping[str, ResolvedValue], name: str) -> Path:
@@ -92,10 +196,10 @@ def _read_stable_bytes(path: Path) -> bytes:
     return content
 
 
-def _manifest_object(content: bytes) -> dict[str, object]:
+def _manifest_object(path: Path, content: bytes) -> dict[str, object]:
     try:
-        value = cast(object, json.loads(content.decode("utf-8")))
-    except (UnicodeError, json.JSONDecodeError) as error:
+        value = JsonSource(path, content).document()
+    except FirmwareImageError as error:
         raise DkFlashError(f"unable to read build manifest: {error}") from error
     if not isinstance(value, dict):
         raise DkFlashError("build manifest must be a JSON object")
@@ -149,23 +253,45 @@ class DkFirmwareSnapshot:
     manifest_sha256: str
     _manifest_bytes: bytes
 
+    def __post_init__(self) -> None:
+        # Parse the private HEX once. Later integrity checks bind the same bytes by SHA-256.
+        manifest = self.manifest
+        hex_bytes = self._verified_bytes(manifest, self.hex_sha256)
+        attestation = manifest.get("attestation")
+        if attestation is None:
+            return
+        if not isinstance(attestation, dict):
+            raise DkFlashError("build manifest attestation must be an object")
+        digest = attestation.get("normalized_image_sha256")
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise DkFlashError("manifest normalized_image_sha256 must be canonical lowercase hex")
+        try:
+            validate_attested_hex_snapshot(hex_bytes, digest)
+        except FirmwareBuildError as error:
+            raise DkFlashError(f"invalid attested DK HEX: {error}") from error
+
     @property
     def manifest(self) -> dict[str, object]:
-        return _manifest_object(self._manifest_bytes)
+        return _manifest_object(self.original_manifest_path, self._manifest_bytes)
 
     def verify(self, confirmed_sha256: str) -> None:
-        expected = _validated_hex_sha256(self.manifest, confirmed_sha256)
+        self._verified_bytes(self.manifest, confirmed_sha256)
+
+    def _verified_bytes(self, manifest: dict[str, object], confirmed_sha256: str) -> bytes:
+        expected = _validated_hex_sha256(manifest, confirmed_sha256)
         if expected != self.hex_sha256:
             raise DkFlashError("snapshot HEX identity changed")
         if hashlib.sha256(self._manifest_bytes).hexdigest() != self.manifest_sha256:
             raise DkFlashError("snapshot manifest identity changed")
         if _read_stable_bytes(self.manifest_path) != self._manifest_bytes:
             raise DkFlashError("snapshot manifest bytes changed")
-        actual = hashlib.sha256(_read_stable_bytes(self.hex_path)).hexdigest()
+        content = _read_stable_bytes(self.hex_path)
+        actual = hashlib.sha256(content).hexdigest()
         if actual != expected:
             raise DkFlashError(
                 f"firmware HEX changed after validation: expected {expected}, found {actual}"
             )
+        return content
 
 
 def _firmware_paths(
@@ -193,7 +319,8 @@ def snapshot_dk_firmware(
     """Validate exact source bytes and privately stage them before any hardware access."""
     manifest_path, hex_path = _firmware_paths(settings, manifest_path)
     manifest_bytes = _read_stable_bytes(manifest_path)
-    digest = _validated_hex_sha256(_manifest_object(manifest_bytes), confirmed_sha256)
+    manifest = _manifest_object(manifest_path, manifest_bytes)
+    digest = _validated_hex_sha256(manifest, confirmed_sha256)
     hex_bytes = _read_stable_bytes(hex_path)
     actual = hashlib.sha256(hex_bytes).hexdigest()
     if actual != digest:
@@ -208,7 +335,7 @@ def snapshot_dk_firmware(
         _ = private_manifest.write_bytes(manifest_bytes)
         private_hex.chmod(stat.S_IRUSR)
         private_manifest.chmod(stat.S_IRUSR)
-        snapshot = DkFirmwareSnapshot(
+        yield DkFirmwareSnapshot(
             hex_path,
             manifest_path,
             private_hex,
@@ -217,8 +344,6 @@ def snapshot_dk_firmware(
             hashlib.sha256(manifest_bytes).hexdigest(),
             manifest_bytes,
         )
-        snapshot.verify(confirmed_sha256)
-        yield snapshot
 
 
 def _write_report(
@@ -295,131 +420,140 @@ def flash_dk_firmware(
     if recover_debugger is not None:
         if recover_debugger != str(debugger_serial):
             raise DkFlashError("recovery authorization must exactly match debugger serial")
-        if lease is None or lease.purpose != "provision" or snapshot is None:
+        if not isinstance(lease, DeviceLease) or lease.purpose != "provision" or snapshot is None:
             raise DkFlashError("recovery requires a provision-owned lease and preflight snapshot")
         if recovery_evidence is None:
             recovery_evidence = {"authorization_serial": recover_debugger}
-    try:
-        with ExitStack() as stack:
-            if lease is None:
-                lease = stack.enter_context(
-                    DeviceLease("jlink", str(debugger_serial), purpose="flash")
-                )
-            lease.require("jlink", str(debugger_serial))
-            selected_manifest, selected_hex = _firmware_paths(settings, manifest_path)
-            if snapshot is None:
-                snapshot = stack.enter_context(
-                    snapshot_dk_firmware(
-                        settings, confirmed_sha256, manifest_path=selected_manifest
-                    )
-                )
-            if (
-                snapshot.original_manifest_path.absolute() != selected_manifest.absolute()
-                or snapshot.original_hex_path.absolute() != selected_hex.absolute()
-            ):
-                raise DkFlashError(
-                    "borrowed snapshot is not for the configured build or selected manifest"
-                )
-            snapshot.verify(confirmed_sha256)
-            lease.require("jlink", str(debugger_serial))
-            _flash_snapshot(
-                settings,
-                debugger_serial,
-                snapshot,
-                recover_debugger=recover_debugger,
-                recovery_evidence=recovery_evidence,
-            )
-    except ResourceLeaseError as error:
-        raise DkFlashError(str(error)) from error
-
-
-def _flash_snapshot(
-    settings: dict[str, ResolvedValue],
-    debugger_serial: int,
-    snapshot: DkFirmwareSnapshot,
-    *,
-    recover_debugger: str | None = None,
-    recovery_evidence: dict[str, object] | None = None,
-) -> None:
-    library_path = _required_path(settings, "jlink_library")
-    reports_root = _required_path(settings, "reports_dir")
     started_at = datetime.now(UTC).isoformat()
-    programmer: PyLinkFirmwareProgrammer | None = None
+    attempt = DkAttempt("lease")
+    reports_root: Path | None = None
     flashed_bytes: int | None = None
-    phase = "snapshot_verify"
-    primary_error: Exception | None = None
-    cleanup_error: Exception | None = None
-    try:
-        print(f"Selected DK J-Link serial: {debugger_serial}")
-        print(f"Validated HEX: {snapshot.original_hex_path}")
-        print(f"HEX SHA-256: {snapshot.hex_sha256}")
-        snapshot.verify(snapshot.hex_sha256)
-        phase = "programmer"
-        if recover_debugger is None:
-            programmer = PyLinkFirmwareProgrammer(library_path, debugger_serial)
-        else:
-            phase = "native_log_prepare"
-            log_path = reports_root / "firmware-flash-dk" / f"{uuid4().hex}.jlink.log"
-            if recovery_evidence is not None:
-                recovery_evidence["native_log_path"] = str(log_path)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            phase = "programmer"
-            programmer = PyLinkFirmwareProgrammer(
-                library_path,
-                debugger_serial,
-                recover_debugger=recover_debugger,
-                recovery_evidence=recovery_evidence,
-                native_log_path=log_path,
+    with attempt.run():
+        owner = attempt.enter(
+            owned_lease("jlink", str(debugger_serial), purpose="flash", lease=lease),
+            "lease_release",
+        )
+        attempt.phase = "snapshot"
+        selected_manifest, selected_hex = _firmware_paths(settings, manifest_path)
+        if snapshot is None:
+            snapshot = attempt.enter(
+                snapshot_dk_firmware(settings, confirmed_sha256, manifest_path=selected_manifest),
+                "snapshot_cleanup",
             )
-        phase = "open"
-        programmer.open()
-        phase = "snapshot_verify"
-        snapshot.verify(snapshot.hex_sha256)
-        phase = "flash_and_reset"
-        flashed_bytes = programmer.flash_hex(snapshot.hex_path, NRF52840DK_TARGET.application_start)
-    except Exception as error:
-        primary_error = error
-        if programmer is not None and phase in {"open", "flash_and_reset"}:
-            phase = str(getattr(programmer, "evidence", {}).get("phase", phase))
-    finally:
-        if programmer is not None:
-            try:
-                programmer.close()
-            except Exception as error:
-                cleanup_error = error
+        if (
+            snapshot.original_manifest_path.absolute() != selected_manifest.absolute()
+            or snapshot.original_hex_path.absolute() != selected_hex.absolute()
+        ):
+            raise DkFlashError(
+                "borrowed snapshot is not for the configured build or selected manifest"
+            )
+        snapshot.verify(confirmed_sha256)
+        owner.require("jlink", str(debugger_serial))
+        attempt.phase = "transport"
+        require_current = attempt.enter(_programming_transport(owner), "transport_release")
+        reports_root = _required_path(settings, "reports_dir")
+        flashed_bytes = _flash_snapshot(
+            attempt,
+            require_current,
+            _required_path(settings, "jlink_library"),
+            reports_root,
+            debugger_serial,
+            snapshot,
+            recover_debugger,
+            recovery_evidence,
+        )
 
-    error = primary_error if primary_error is not None else cleanup_error
-    if primary_error is None:
-        phase = "close" if cleanup_error is not None else "complete"
-    primary_detail = (
-        f"{type(primary_error).__name__}: {primary_error}" if primary_error is not None else None
-    )
-    cleanup_detail = (
-        f"{type(cleanup_error).__name__}: {cleanup_error}" if cleanup_error is not None else None
-    )
+    error = attempt.error
     if recovery_evidence is not None:
         recovery_evidence.update(
-            phase=phase, primary_detail=primary_detail, cleanup_detail=cleanup_detail
+            phase=attempt.phase,
+            primary_detail=attempt.primary_detail,
+            cleanup_detail=attempt.cleanup_detail,
         )
-    report = _write_report(
-        reports_root,
-        started_at=started_at,
-        outcome="environment-failure" if error is not None else "command-succeeded",
-        detail=str(error) if error is not None else None,
-        debugger_serial=debugger_serial,
-        snapshot=snapshot,
-        flashed_bytes=flashed_bytes,
-        phase=phase,
-        cleanup_detail=cleanup_detail,
-        primary_detail=primary_detail,
-        recovery=recovery_evidence,
-    )
+    if reports_root is None or snapshot is None:
+        attempt.propagate_interruption()
+        assert error is not None
+        raise DkFlashError(str(error), attempt=attempt) from error
+    with attempt.reporting():
+        report = _write_report(
+            reports_root,
+            started_at=started_at,
+            outcome="environment-failure" if error is not None else "command-succeeded",
+            detail=attempt.detail,
+            debugger_serial=debugger_serial,
+            snapshot=snapshot,
+            flashed_bytes=flashed_bytes,
+            phase=attempt.phase,
+            cleanup_detail=attempt.cleanup_detail,
+            primary_detail=attempt.primary_detail,
+            recovery=recovery_evidence,
+        )
     if error is not None:
-        raise DkFlashError(f"DK firmware flash failed; report: {report}") from error
+        attempt.propagate_interruption()
+        message = f"DK firmware flash failed; report: {report}"
+        raise DkFlashError(message, attempt=attempt) from error
     print(
         f"DK firmware flash command succeeded (J-Link API result: {flashed_bytes}); "
         f"report: {report}"
     )
+
+
+@contextmanager
+def _programming_transport(owner: DeviceLease) -> Generator[Callable[[], None]]:
+    with owner.transport() as require_current:
+        yield require_current
+        # The programmer closes before this scope exits. A stale lock cannot
+        # certify an operation even if the native API returned success.
+        require_current()
+
+
+def _flash_snapshot(
+    attempt: DkAttempt,
+    require_current: Callable[[], None],
+    library_path: Path,
+    reports_root: Path,
+    debugger_serial: int,
+    snapshot: DkFirmwareSnapshot,
+    recover_debugger: str | None,
+    recovery_evidence: dict[str, object] | None,
+) -> int:
+    print(f"Selected DK J-Link serial: {debugger_serial}")
+    print(f"Validated HEX: {snapshot.original_hex_path}")
+    print(f"HEX SHA-256: {snapshot.hex_sha256}")
+    attempt.phase = "snapshot_verify"
+    snapshot.verify(snapshot.hex_sha256)
+    require_current()
+    attempt.phase = "programmer"
+    if recover_debugger is None:
+        programmer = PyLinkFirmwareProgrammer(library_path, debugger_serial)
+    else:
+        attempt.phase = "native_log_prepare"
+        log_path = reports_root / "firmware-flash-dk" / f"{uuid4().hex}.jlink.log"
+        if recovery_evidence is not None:
+            recovery_evidence["native_log_path"] = str(log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        attempt.phase = "programmer"
+        programmer = PyLinkFirmwareProgrammer(
+            library_path,
+            debugger_serial,
+            recover_debugger=recover_debugger,
+            recovery_evidence=recovery_evidence,
+            native_log_path=log_path,
+        )
+    attempt.enter(closing(programmer), "close")
+    try:
+        attempt.phase = "open"
+        require_current()
+        programmer.open()
+        attempt.phase = "snapshot_verify"
+        snapshot.verify(snapshot.hex_sha256)
+        require_current()
+        attempt.phase = "flash_and_reset"
+        return programmer.flash_hex(snapshot.hex_path, NRF52840DK_TARGET.application_start)
+    except Exception:
+        if attempt.phase in {"open", "flash_and_reset"}:
+            attempt.phase = str(getattr(programmer, "evidence", {}).get("phase", attempt.phase))
+        raise
 
 
 class FlashArguments(argparse.Namespace):

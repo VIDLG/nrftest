@@ -31,15 +31,8 @@ class ZephyrPin:
 
 
 @dataclass(frozen=True)
-class AutoPtsPin:
-    repository: str
-    commit: str
-
-
-@dataclass(frozen=True)
 class UpstreamPins:
     zephyr: ZephyrPin
-    autopts: AutoPtsPin
 
 
 def _required_string(table: Mapping[str, object], key: str, location: str) -> str:
@@ -58,11 +51,9 @@ def load_upstream_pins(path: Path = LOCK_PATH) -> UpstreamPins:
     if document.get("schema_version") != 1:
         raise SetupError("upstream lock schema_version must be 1")
     zephyr_value = document.get("zephyr")
-    autopts_value = document.get("autopts")
-    if not isinstance(zephyr_value, dict) or not isinstance(autopts_value, dict):
-        raise SetupError("upstream lock must contain [zephyr] and [autopts] tables")
+    if not isinstance(zephyr_value, dict):
+        raise SetupError("upstream lock must contain [zephyr] table")
     zephyr = cast(dict[str, object], zephyr_value)
-    autopts = cast(dict[str, object], autopts_value)
     toolchains_value = zephyr.get("sdk_gnu_toolchains")
     if not isinstance(toolchains_value, list) or not toolchains_value:
         raise SetupError("zephyr.sdk_gnu_toolchains must be a non-empty string array")
@@ -77,23 +68,20 @@ def load_upstream_pins(path: Path = LOCK_PATH) -> UpstreamPins:
         sdk_version=_required_string(zephyr, "sdk_version", "zephyr"),
         sdk_gnu_toolchains=tuple(toolchains),
     )
-    autopts_pin = AutoPtsPin(
-        repository=_required_string(autopts, "repository", "autopts"),
-        commit=_required_string(autopts, "commit", "autopts"),
-    )
-    for name, commit in (("zephyr", zephyr_pin.commit), ("autopts", autopts_pin.commit)):
-        if len(commit) != 40 or any(character not in "0123456789abcdef" for character in commit):
-            raise SetupError(f"{name}.commit must be a lowercase 40-character Git SHA")
-    return UpstreamPins(zephyr=zephyr_pin, autopts=autopts_pin)
+    if len(zephyr_pin.commit) != 40 or any(
+        character not in "0123456789abcdef" for character in zephyr_pin.commit
+    ):
+        raise SetupError("zephyr.commit must be a lowercase 40-character Git SHA")
+    return UpstreamPins(zephyr=zephyr_pin)
 
 
 def _required_path(settings: dict[str, ResolvedValue], name: str) -> Path:
-    value = settings[name].value
-    if value is None:
+    setting = settings.get(name)
+    if setting is None or setting.value is None:
         raise SetupError(
             f"{name} is not configured; set it in nrftest.local.toml or its NRFTEST_* variable"
         )
-    return Path(value)
+    return Path(setting.value)
 
 
 def _command_environment() -> dict[str, str]:
@@ -268,24 +256,6 @@ def _setup_zephyr_sources(
         print(f"Zephyr modules already initialized: {workspace_root}")
 
 
-def _validate_autopts_repository(pin: AutoPtsPin, autopts_root: Path) -> None:
-    _validate_repository(autopts_root, pin.repository, pin.commit, "AutoPTS")
-
-
-def _setup_autopts(pin: AutoPtsPin, autopts_root: Path) -> None:
-    if not autopts_root.exists():
-        autopts_root.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            _ = GitRepository.clone_blobless(
-                pin.repository,
-                autopts_root,
-                commit=pin.commit,
-            )
-        except GitRepositoryError as error:
-            raise SetupError(str(error)) from error
-    _validate_autopts_repository(pin, autopts_root)
-
-
 def setup_sources(
     pins: UpstreamPins,
     settings: dict[str, ResolvedValue],
@@ -295,13 +265,8 @@ def setup_sources(
     _require_commands()
     zephyr_root = _required_path(settings, "zephyr_root")
     west_workspace = _required_path(settings, "west_workspace")
-    autopts_root = _required_path(settings, "autopts_root")
-    if zephyr_root == autopts_root or zephyr_root in autopts_root.parents:
-        raise SetupError("Zephyr and AutoPTS destinations must be independent")
     if west_workspace in zephyr_root.parents or west_workspace == zephyr_root:
         raise SetupError("Zephyr west workspace must be outside the canonical source checkout")
-    if west_workspace == autopts_root or west_workspace in autopts_root.parents:
-        raise SetupError("Zephyr west workspace and AutoPTS destinations must be independent")
     _setup_zephyr_sources(
         pins.zephyr,
         zephyr_root,
@@ -309,7 +274,6 @@ def setup_sources(
         update=update,
         allow_dirty=_source_mode(settings) == "development",
     )
-    _setup_autopts(pins.autopts, autopts_root)
 
 
 def _validate_sdk(sdk_root: Path, version: str) -> None:
@@ -364,14 +328,11 @@ def print_status(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> None
     zephyr_root = _required_path(settings, "zephyr_root")
     west_workspace = _required_path(settings, "west_workspace")
     sdk_root = _required_path(settings, "zephyr_sdk_root")
-    autopts_root = _required_path(settings, "autopts_root")
     print(f"Zephyr: {pins.zephyr.repository} ({pins.zephyr.commit})")
     print(f"  source: {zephyr_root} [{_path_state(zephyr_root)}]")
     print(f"  west workspace: {west_workspace} [{_path_state(west_workspace)}]")
     print(f"Zephyr SDK: {pins.zephyr.sdk_version}")
     print(f"  path: {sdk_root} [{_path_state(sdk_root)}]")
-    print(f"AutoPTS: {pins.autopts.commit}")
-    print(f"  path: {autopts_root} [{_path_state(autopts_root)}]")
 
 
 def _validate_west_modules(workspace_root: Path) -> int:
@@ -403,12 +364,12 @@ def _validate_west_modules(workspace_root: Path) -> int:
     return count
 
 
-def verify_upstream(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> None:
+def verify_firmware_sources(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> int:
+    """Verify Zephyr, its West workspace and SDK, returning the active project count."""
     _require_commands()
     zephyr_root = _required_path(settings, "zephyr_root")
     west_workspace = _required_path(settings, "west_workspace")
     sdk_root = _required_path(settings, "zephyr_sdk_root")
-    autopts_root = _required_path(settings, "autopts_root")
     marker = west_workspace / SOURCES_READY_MARKER
     manifest_root = west_workspace / "zephyr"
     allow_dirty = _source_mode(settings) == "development"
@@ -432,8 +393,12 @@ def verify_upstream(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> N
             + f"{pins.zephyr.commit}: {marker}"
         )
     module_count = _validate_west_modules(west_workspace)
-    _validate_autopts_repository(pins.autopts, autopts_root)
     _validate_sdk(sdk_root, pins.zephyr.sdk_version)
+    return module_count
+
+
+def verify_upstream(pins: UpstreamPins, settings: dict[str, ResolvedValue]) -> None:
+    module_count = verify_firmware_sources(pins, settings)
     print(f"Pinned upstream sources ({module_count} West projects) and Zephyr ARM SDK verified")
 
 
@@ -449,7 +414,7 @@ def _parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     _ = subparsers.add_parser("status", help="show pinned revisions and destination state")
     _ = subparsers.add_parser("verify", help="verify exact sources and SDK without modifying them")
-    sources = subparsers.add_parser("sources", help="install pinned Zephyr and AutoPTS sources")
+    sources = subparsers.add_parser("sources", help="install pinned Zephyr sources")
     _ = sources.add_argument(
         "--update",
         action="store_true",

@@ -18,12 +18,11 @@ from tests.unit.test_firmware_image import (
     multifunction_document,
     multifunction_profile_document,
     write_fault_source_tree,
+    write_sparse_dk_image,
 )
 from tools import build_firmware as firmware
 from tools import export_fixture_contract as exporter
-from tools.blehub_fixture_policy import MULTIFUNCTION_SETTINGS
 from tools.build_firmware import (
-    ATTESTATION_SLOT_MARKER,
     NRF52840DK_TARGET,
     FirmwareBuildError,
     _write_manifest,
@@ -33,6 +32,7 @@ from tools.build_firmware import (
     validate_attested_artifacts,
 )
 from tools.firmware_image import REGRESSION_SETTING, FirmwareImageError, FirmwareImageRequest
+from tools.multifunction_fixture_policy import MULTIFUNCTION_SETTINGS
 
 
 @dataclass(frozen=True)
@@ -67,26 +67,33 @@ def _hex_write(root: Path, binary: bytes) -> None:
     image.write_hex_file(str(root / "zephyr/zephyr.hex"))
 
 
-def _build(parent: Path, image_id: str = "nrf-multifunction-rf-v2-a") -> BuildEvidence:
+def _build(
+    parent: Path,
+    image_id: str = "nrf-multifunction-rf-v2-a",
+    *,
+    local_name: str | None = None,
+) -> BuildEvidence:
     """Synthetic artifacts and mocked Git only: no compiler or physical device."""
     parent.mkdir(parents=True, exist_ok=True)
     declaration = parent / "selected-image.json"
     profile = parent / "selected-profile.json"
-    _json_write(declaration, multifunction_document(image_id[-1]))
-    _json_write(profile, multifunction_profile_document(image_id[-1]))
+    slot = image_id[-1]
+    image = multifunction_document(slot)
+    rf_profile = multifunction_profile_document(slot)
+    if local_name is not None:
+        rf_profile["advertising"]["local_name"] = local_name
+    _json_write(declaration, image)
+    _json_write(profile, rf_profile)
     request = FirmwareImageRequest.load(declaration, profile)
     root = parent / "build" / "images" / image_id
-    (root / "zephyr").mkdir(parents=True)
-    zero_binary = b"synthetic firmware\x00" + ATTESTATION_SLOT_MARKER + b"0" * 64 + b"\x00tail"
-    digest = hashlib.sha256(zero_binary).hexdigest()
-    binary = zero_binary.replace(b"0" * 64, digest.encode("ascii"))
-    (root / "zephyr/zephyr.bin").write_bytes(binary)
+    digest = write_sparse_dk_image(root)
     (root / "zephyr/zephyr.elf").write_bytes(b"synthetic ELF for hash validation only")
-    _hex_write(root, binary)
     assert validate_attested_artifacts(root, NRF52840DK_TARGET, digest) == digest
-    generated = root / "blehub-attestation.conf"
+    generated = root / "fixture-attestation.conf"
     generated.write_text(request.render_attestation_config(digest), encoding="utf-8")
     values = {**NRF52840DK_TARGET.required_config, **parse_dotconfig(generated)}
+    if values.get("CONFIG_BTTESTER_NOTIFY_OBSERVATION") == "y":
+        values["CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER"] = "y"
     (root / "zephyr/.config").write_text(
         "\n".join(
             f"# {name} is not set" if value == "n" else f"{name}={value}"
@@ -155,7 +162,7 @@ def _assert_rejected(build: BuildEvidence, match: str | None = None) -> None:
     assert not build.output.exists()
 
 
-def test_generic_build_request_is_not_blehub_contract_admission(tmp_path: Path) -> None:
+def test_generic_build_request_is_not_multifunction_contract_admission(tmp_path: Path) -> None:
     declaration, profile = caller_owned_documents(fault=True)
     declaration_path, profile_path = tmp_path / "image.json", tmp_path / "profile.json"
     _ = declaration_path.write_text(json.dumps(declaration), encoding="utf-8")
@@ -242,15 +249,53 @@ def test_export_rechecks_archived_host_bytes_not_just_tester(
     _assert_rejected(build, "Tester file SHA-256")
 
 
-def test_multifunction_contract_export_and_check_preserve_exact_role(tmp_path: Path) -> None:
-    build = _build(tmp_path, "nrf-multifunction-rf-v2-b")
+@pytest.mark.parametrize(("slot", "service"), [("a", "fd600000"), ("b", "fd700000")])
+def test_multifunction_contract_export_and_check_preserve_exact_role(
+    tmp_path: Path, slot: str, service: str
+) -> None:
+    build = _build(tmp_path, f"nrf-multifunction-rf-v2-{slot}")
     contract = build.export()
     assert contract == {**build.identity, "fixture_role": "multifunction-rf"}
-    assert contract["capabilities"] == multifunction_document()["capabilities"]
-    assert contract["profile_id"] == "blehub-nrf52840-multifunction-v2-b"
-    assert contract["local_name"] == "BleHubMultiRfV2DKB"
-    assert contract["service_uuid"] == "fd700000-0000-4000-8000-000000000000"
+    assert contract["capabilities"] == multifunction_document(slot)["capabilities"]
+    assert contract["image_id"] == f"nrf-multifunction-rf-v2-{slot}"
+    assert contract["profile_id"] == f"nrf52840-multifunction-v2-{slot}"
+    assert contract["local_name"] == f"RF-Test-{slot.upper()}"
+    assert contract["service_uuid"] == f"{service}-0000-4000-8000-000000000000"
     assert build.export(check=True) == contract
+
+
+@pytest.mark.parametrize("slot", ["a", "b"])
+def test_custom_profile_name_survives_export_and_must_match_manifest(
+    tmp_path: Path, slot: str
+) -> None:
+    name = "Lab node 07"
+    build = _build(tmp_path, f"nrf-multifunction-rf-v2-{slot}", local_name=name)
+    assert build.identity["local_name"] == name
+    assert build.export()["local_name"] == name
+    assert build.export(check=True)["local_name"] == name
+
+    manifest = _json_read(build.manifest)
+    manifest["image_request"]["local_name"] = "Lab node 08"
+    _json_write(build.manifest, manifest)
+    with pytest.raises(exporter.FixtureContractError, match="image_request local_name"):
+        build.export(check=True)
+
+
+@pytest.mark.parametrize("role", ["read-only", "updates"])
+def test_host_values_affect_only_the_profile_snapshot(build: BuildEvidence, role: str) -> None:
+    original = FirmwareImageRequest.load(build.declaration, build.profile)
+    profile = _json_read(build.profile)
+    chars = profile["services"][0]["characteristics"]
+    field = next(item for item in chars if item["role"] == role)
+    if role == "updates":
+        field = field["descriptors"][0]
+        assert field["uuid"] == "00002901-0000-1000-8000-00805f9b34fb"
+        assert bytes.fromhex(field["initial_value_hex"]) == b"Events"
+    field["initial_value_hex"] = b"Changed".hex()
+    _json_write(build.profile, profile)
+    changed = FirmwareImageRequest.load(build.declaration, build.profile)
+    assert changed.render_attestation_config() == original.render_attestation_config()
+    _assert_rejected(build, match="rf-profile.json SHA-256")
 
 
 @pytest.mark.parametrize("mutation", ["caps", "runtime", "timeout", "auth", "context", "roles"])
@@ -337,7 +382,7 @@ def test_v2_export_rejects_wrong_role_config(
         )
     else:
         path = build.root / (
-            "blehub-attestation.conf" if location == "generated" else "zephyr/.config"
+            "fixture-attestation.conf" if location == "generated" else "zephyr/.config"
         )
         path.write_text(path.read_text(encoding="utf-8") + f"{setting}={wrong}\n", encoding="utf-8")
     _assert_rejected(build)
@@ -490,7 +535,7 @@ def test_read_hold_y_is_rejected(build: BuildEvidence, location: str) -> None:
         )
     else:
         path = build.root / (
-            "blehub-attestation.conf" if location == "generated" else "zephyr/.config"
+            "fixture-attestation.conf" if location == "generated" else "zephyr/.config"
         )
         content = path.read_text(encoding="utf-8") + "CONFIG_BTTESTER_GATT_READ_HOLD=y\n"
         path.write_text(content, encoding="utf-8")
@@ -503,7 +548,7 @@ def test_read_hold_y_is_rejected(build: BuildEvidence, location: str) -> None:
 def test_config_must_match_selected_request_and_resolved_validation(
     build: BuildEvidence, mutation: str
 ) -> None:
-    generated = build.root / "blehub-attestation.conf"
+    generated = build.root / "fixture-attestation.conf"
     if mutation in {"bytes", "rehash"}:
         generated.write_bytes(generated.read_bytes() + b"# changed\n")
         if mutation == "rehash":
@@ -518,8 +563,8 @@ def test_config_must_match_selected_request_and_resolved_validation(
         config.write_text(
             config.read_text(encoding="utf-8")
             + {
-                "attestation-off": "CONFIG_BTTESTER_BLEHUB_ATTESTATION=n\n",
-                "capabilities": 'CONFIG_BTTESTER_BLEHUB_CAPABILITY_0="att-read-hold"\n',
+                "attestation-off": "CONFIG_BTTESTER_FIXTURE_ATTESTATION=n\n",
+                "capabilities": 'CONFIG_BTTESTER_FIXTURE_CAPABILITY_0="att-read-hold"\n',
                 "board-config": "CONFIG_BT_PERIPHERAL=n\n",
             }[mutation],
             encoding="utf-8",
@@ -590,10 +635,52 @@ def test_rehashed_artifacts_still_require_real_hex_bin_and_normalized_digest(
     _assert_rejected(build, "HEX|embedded|normalized")
 
 
+@pytest.mark.parametrize("address", [0x80000, 0x100000, 0x10001000])
+def test_rehashed_extra_hex_data_cannot_be_authorized_by_a_matching_segment_list(
+    build: BuildEvidence, address: int
+) -> None:
+    path = build.root / "zephyr/zephyr.hex"
+    image = IntelHex(str(path))
+    image[address] = 0xFF
+    image.write_hex_file(str(path))
+    _refresh_artifact_entries(build)
+    segments = firmware.validate_flash_segments(flash_segments_from_hex(path), NRF52840DK_TARGET)
+    _mutate_manifest(
+        build,
+        lambda doc: doc.update(
+            nrf52840_flash_segments=[
+                {"start": hex(start), "end_exclusive": hex(end)} for start, end in segments
+            ]
+        ),
+    )
+    _assert_rejected(build, "HEX")
+
+
+@pytest.mark.parametrize("mutation", ["linked", "replaced"])
+def test_export_rejects_replacement_after_raw_hash_check(
+    build: BuildEvidence, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    path = build.root / "zephyr/zephyr.hex"
+    original = path.with_suffix(".original")
+    expect = exporter._expect
+
+    def replace_after_hash(actual: object, expected: object, description: str) -> None:
+        expect(actual, expected, description)
+        if description == "zephyr/zephyr.hex artifact hash/size":
+            path.rename(original)
+            if mutation == "linked":
+                path.symlink_to(original)
+            else:
+                path.write_bytes(original.read_bytes().lower())
+
+    monkeypatch.setattr(exporter, "_expect", replace_after_hash)
+    _assert_rejected(build, "linked|changed during snapshot")
+
+
 def test_copied_digest_cannot_authorize_a_fake_manifest(build: BuildEvidence) -> None:
     fake_digest = "1" * 64
     request = FirmwareImageRequest.load(build.declaration, build.profile)
-    generated = build.root / "blehub-attestation.conf"
+    generated = build.root / "fixture-attestation.conf"
     generated.write_text(request.render_attestation_config(fake_digest), encoding="utf-8")
     config = build.root / "zephyr/.config"
     config.write_text(
@@ -686,7 +773,7 @@ def test_output_symlinks_are_never_followed(build: BuildEvidence, mode: str, che
         "profile",
         "image-declaration.json",
         "rf-profile.json",
-        "blehub-attestation.conf",
+        "fixture-attestation.conf",
         "zephyr/.config",
         "zephyr/zephyr.elf",
         "zephyr/zephyr.hex",

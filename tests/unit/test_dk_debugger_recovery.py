@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,7 +13,6 @@ from pylink.enums import JLinkFlags
 from pylink.errors import JLinkFlashException
 from pylink.jlink import JLink as InstalledJLink
 
-from host.nrftest.resource_lease import DeviceLease
 from host.nrftest.target_reset import (
     UICR_APPROTECT_ADDRESS,
     UICR_APPROTECT_DISABLED,
@@ -20,13 +20,15 @@ from host.nrftest.target_reset import (
     PyLinkTargetResetDriver,
     TargetResetError,
 )
+from host.nrftest_fixture.resource_lease import DeviceLease
 from tests.unit import test_provision_dk_firmware as provision_tests
+from tests.unit.test_dk_firmware_snapshot import attested_hex
 from tests.unit.test_provision_dk_firmware import ProvisionCase
 from tools import flash_dk_firmware as flash
 from tools import provision_dk_firmware as provision
 from tools.config import ResolvedValue
 
-SERIAL = 1050252028
+SERIAL = 1000000101
 provision_case = provision_tests.provision_case
 
 
@@ -306,12 +308,19 @@ def _prepare_recovery(
 ) -> bytes:
     case.settings["jlink_library"] = ResolvedValue(str(_library(tmp_path)), "test")
     # Exercise the exact selected B identity, not the fixture's default A contract.
+    hex_bytes, normalized = attested_hex("nrf-multifunction-rf-v2-b")
+    (case.manifest.parent / "zephyr" / "zephyr.hex").write_bytes(hex_bytes)
+    case.confirmed_sha256 = hashlib.sha256(hex_bytes).hexdigest()
     case.installed.update(
         image_id="nrf-multifunction-rf-v2-b",
-        profile_id="blehub-nrf52840-multifunction-v2-b",
-        local_name="BleHubMultiRfV2DKB",
+        image_sha256=normalized,
+        profile_id="nrf52840-multifunction-v2-b",
+        local_name="RF-Test-B",
+        service_uuid="fd700000-0000-4000-8000-000000000000",
     )
     manifest = json.loads(case.manifest.read_bytes())
+    manifest["artifacts"][0]["sha256"] = case.confirmed_sha256
+    manifest["attestation"]["normalized_image_sha256"] = normalized
     manifest["attestation"]["installed_identity"] = case.installed
     case.manifest.write_text(json.dumps(manifest), encoding="utf-8")
     contract = {**case.installed, "fixture_role": "multifunction-rf"}
@@ -335,7 +344,7 @@ def _prepare_recovery(
         return capture(*args, **kwargs)
 
     monkeypatch.setattr(provision, "run_attestation", attest)
-    return (case.manifest.parent / "zephyr" / "zephyr.hex").read_bytes()
+    return hex_bytes
 
 
 @pytest.mark.parametrize("wrong_btp", [False, True])
@@ -350,16 +359,7 @@ def test_recovery_orders_nonvolatile_programming_release_and_btp_contract_proof(
     original_bytes = _prepare_recovery(case, fake_link, monkeypatch, tmp_path)
     if wrong_btp:
         # Preflight B passes; only the post-flash installed identity is substituted.
-        original_capture = provision.run_attestation
-
-        def wrong_capture(*args, **kwargs):
-            result = original_capture(*args, **kwargs)
-            installed = json.loads(case.attestation.read_bytes())
-            installed["image_sha256"] = "cd" * 32
-            case.attestation.write_text(json.dumps(installed), encoding="utf-8")
-            return result
-
-        monkeypatch.setattr(provision, "run_attestation", wrong_capture)
+        case.installed["image_sha256"] = "cd" * 32
         with pytest.raises(provision.ProvisionError, match="image_sha256"):
             _recover(case)
     else:
@@ -521,7 +521,37 @@ def test_recovery_option_is_provision_only_and_requires_provision_ownership(
         flash.flash_dk_firmware(case.settings, case.confirmed_sha256, recover_debugger=str(SERIAL))
 
 
+@pytest.mark.parametrize("recovery", [False, True])
 def test_close_only_failure_is_cleanup_not_primary_and_blocks_btp(
+    provision_case: ProvisionCase,
+    fake_link: FakeLink,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    recovery: bool,
+) -> None:
+    case = provision_case
+    _prepare_recovery(case, fake_link, monkeypatch, tmp_path)
+    fake_link.failures = {"close"}
+    fake_link.prompts = int(recovery)
+    with pytest.raises(provision.ProvisionError, match="failed closed"):
+        if recovery:
+            _recover(case)
+        else:
+            case.run(manifest_path=case.manifest)
+    report = case.report()
+    assert report["primary_detail"] is None
+    assert "injected close failure" in report["cleanup_detail"]
+    if recovery:
+        assert report["recovery"]["primary_detail"] is None
+        assert report["recovery"]["phase"] == "close"
+    else:
+        assert report["recovery"] is None
+    assert fake_link.calls[-2:] == ["run", "close"]
+    assert not case.attestation.exists()
+    assert not fake_link.lease.active
+
+
+def test_normal_provision_preserves_programmer_failure_and_close_error(
     provision_case: ProvisionCase,
     fake_link: FakeLink,
     monkeypatch: pytest.MonkeyPatch,
@@ -529,15 +559,14 @@ def test_close_only_failure_is_cleanup_not_primary_and_blocks_btp(
 ) -> None:
     case = provision_case
     _prepare_recovery(case, fake_link, monkeypatch, tmp_path)
-    fake_link.failures = {"close"}
+    fake_link.prompts = 0
+    fake_link.failures = {"application", "close"}
     with pytest.raises(provision.ProvisionError, match="failed closed"):
-        _recover(case)
+        case.run(manifest_path=case.manifest)
     report = case.report()
-    assert report["primary_detail"] is None
-    assert report["recovery"]["primary_detail"] is None
-    assert "injected close failure" in report["cleanup_detail"]
-    assert report["recovery"]["phase"] == "close"
-    assert fake_link.calls[-2:] == ["run", "close"]
+    assert report["recovery"] is None
+    assert "injected application failure" in str(report["primary_detail"])
+    assert "injected close failure" in str(report["cleanup_detail"])
     assert not case.attestation.exists()
     assert not fake_link.lease.active
 

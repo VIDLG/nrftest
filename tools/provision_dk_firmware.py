@@ -2,31 +2,52 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import cast
 
 from serial.tools import list_ports
 
-from host.nrftest.autopts_adapter import SerialPort, select_application_port
-from host.nrftest.cli import run_attestation
-from host.nrftest.resource_lease import DeviceLease, ResourceLeaseError, canonical_identity
+from host.nrftest.cli import run_attestation, verify_attestation_prerequisites
+from host.nrftest.serial_port import (
+    SerialIdentity,
+    SerialPort,
+    require_same_port,
+    select_application_port,
+)
 from host.nrftest.telemetry import TelemetryError, write_json_report
-from tools.blehub_fixture_policy import validate_blehub_fixture_identity
+from host.nrftest_fixture.fixture_attestation import (
+    FixtureAttestationError,
+    InstalledImageAttestation,
+    parse_attestation,
+    require_nonzero_sha256,
+    verify_reviewed_attestation,
+)
+from host.nrftest_fixture.fixture_contract import FixtureContractError
+from host.nrftest_fixture.image_identity import (
+    FirmwareImageError,
+    validate_multifunction_fixture_identity,
+)
+from host.nrftest_fixture.resource_lease import (
+    DeviceLease,
+    ResourceLeaseError,
+    canonical_identity,
+    owned_lease,
+    resource_from_usb,
+    usb_identity,
+)
 from tools.build_firmware import (
     NRF52840DK_TARGET,
     FirmwareBuildError,
     validate_locked_source_manifest,
 )
 from tools.config import ConfigError, ResolvedValue, resolve_current_settings
-from tools.firmware_image import (
-    FirmwareImageError,
-    validate_attestation_envelope,
-)
+from tools.firmware_image import JsonSource
 from tools.flash_dk_firmware import (
+    DkAttempt,
     DkFirmwareSnapshot,
     DkFlashError,
     _read_stable_bytes,
@@ -64,8 +85,8 @@ def _required_path(settings: dict[str, ResolvedValue], name: str) -> Path:
 def _load_object_snapshot(path: Path, description: str) -> tuple[dict[str, object], str]:
     try:
         content = _read_stable_bytes(path)
-        value = cast(object, json.loads(content.decode("utf-8")))
-    except (DkFlashError, OSError, UnicodeError, json.JSONDecodeError) as error:
+        value = JsonSource(path, content).document()
+    except (DkFlashError, OSError, FirmwareImageError) as error:
         raise ProvisionError(f"unable to read {description} {path}: {error}") from error
     if not isinstance(value, dict):
         raise ProvisionError(f"{description} must be a JSON object")
@@ -77,13 +98,10 @@ def _load_object(path: Path, description: str) -> dict[str, object]:
 
 
 def _canonical_sha256(value: object, description: str) -> str:
-    if (
-        not isinstance(value, str)
-        or re.fullmatch(r"[0-9a-f]{64}", value) is None
-        or value == "0" * 64
-    ):
-        raise ProvisionError(f"{description} is not canonical or is a zero-digest build probe")
-    return value
+    try:
+        return require_nonzero_sha256(value, description)
+    except FirmwareImageError as error:
+        raise ProvisionError(str(error)) from error
 
 
 def _validate_capabilities(identity: dict[str, object]) -> None:
@@ -123,9 +141,11 @@ def _assert_identity_matches(
 ) -> None:
     for identity in (expected, actual):
         try:
-            validate_blehub_fixture_identity(identity)
-            validate_attestation_envelope(identity)
-        except FirmwareImageError as error:
+            validate_multifunction_fixture_identity(identity)
+            verify_reviewed_attestation(
+                parse_attestation({key: identity[key] for key in ATTESTATION_KEYS})
+            )
+        except (FirmwareImageError, FixtureContractError, FixtureAttestationError) as error:
             raise ProvisionError(str(error)) from error
     for field in sorted(ATTESTATION_KEYS - {"schema_version"}):
         if expected.get(field) != actual.get(field):
@@ -233,36 +253,63 @@ def _provision_serial(settings: dict[str, ResolvedValue]) -> str:
     return identities[0].split(":", 1)[1]
 
 
-def _attest_dk(
-    settings: dict[str, ResolvedValue], *, output_path: Path, serial: str, lease: DeviceLease
-) -> None:
-    """Select the leased physical DK despite USB/J-Link leading-zero differences."""
+def _select_dk_port(
+    settings: dict[str, ResolvedValue], serial: str, lease: DeviceLease
+) -> SerialIdentity:
+    """Disambiguate VCOMs by the physical lease, retaining the USB serial spelling."""
     lease.require("jlink", serial)
-    candidates: list[SerialPort] = []
-    for port in list_ports.comports():
-        if (port.vid, port.pid) != (0x1366, 0x1061) or port.serial_number is None:
-            continue
-        try:
-            identity = canonical_identity("jlink", port.serial_number)
-        except ResourceLeaseError:
-            continue
-        if identity == lease.identity:
-            candidates.append(port)
     port_setting = settings.get("device_port")
-    selected = select_application_port(
-        port_name=port_setting.value if port_setting is not None else None,
-        ports=candidates,
+    port_name = port_setting.value if port_setting is not None else None
+    ports = list(list_ports.comports())
+    if port_name is None:
+        candidates: list[SerialPort] = []
+        for port in ports:
+            try:
+                identity = usb_identity(port.vid, port.pid, port.serial_number)
+            except ResourceLeaseError:
+                continue
+            if identity == lease.identity:
+                candidates.append(port)
+        port_name = select_application_port(ports=candidates).port
+    selected = select_application_port(port_name=port_name, ports=ports)
+    try:
+        lease.require(*resource_from_usb(selected.vid, selected.pid, selected.serial_number))
+    except ResourceLeaseError as error:
+        raise ProvisionError(
+            f"port {selected.port!r} is not bound to the active DK lease {lease.identity}"
+        ) from error
+    return selected
+
+
+def _preflight_output(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        raise ProvisionError(f"attestation output already exists or is linked: {path}")
+    if any(parent.is_symlink() for parent in path.absolute().parents):
+        raise ProvisionError(f"attestation output directory is linked: {path.parent}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Exercise creation and removal without publishing an empty installed proof.
+        with NamedTemporaryFile(dir=path.parent, prefix=".nrftest-attestation-"):
+            pass
+    except OSError as error:
+        raise ProvisionError(f"unable to prepare attestation output {path}: {error}") from error
+
+
+def _attest_dk(
+    settings: dict[str, ResolvedValue],
+    *,
+    output_path: Path,
+    selected: SerialIdentity,
+    lease: DeviceLease,
+) -> InstalledImageAttestation:
+    result = run_attestation(
+        settings,
+        output_path=output_path,
+        port_name=selected.port,
+        lease=lease,
+        expected_port=selected,
     )
-    # The transport's literal serial check must use the enumerated spelling;
-    # the borrowed lease still enforces canonical physical identity at open.
-    attestation_settings = {
-        **settings,
-        "device_serial": ResolvedValue(selected.serial_number, "leased DK USB enumeration"),
-    }
-    lease.require("jlink", serial)
-    _ = run_attestation(
-        attestation_settings, output_path=output_path, port_name=selected.port, lease=lease
-    )
+    return result.attestation
 
 
 def provision_dk(
@@ -277,8 +324,7 @@ def provision_dk(
     """Flash explicitly, then prove the installed image through BTP attestation."""
     started_at = datetime.now(UTC)
     reports_root = _required_path(settings, "reports_dir")
-    outcome = "failure"
-    detail: str | None = None
+
     confirmed_sha256 = confirmed_sha256.strip().casefold()
     recovery: dict[str, object] | None = None
     if recover_debugger is not None:
@@ -296,87 +342,89 @@ def provision_dk(
         "confirmed_hex_sha256": confirmed_sha256,
         "recovery": recovery,
     }
-    phase = "authorization"
-    try:
+    attempt = DkAttempt("authorization")
+    with attempt.run():
         serial = _provision_serial(settings)
         if recover_debugger is not None and recover_debugger != serial:
             raise ProvisionError(
                 "recovery authorization must exactly match configured DK debugger serial "
                 + f"{serial}"
             )
-        phase = "lease"
-        with DeviceLease("jlink", serial, purpose="provision") as lease:
-            evidence["device_identity"] = lease.identity
-            phase = "snapshot"
-            with snapshot_dk_firmware(
-                settings, confirmed_sha256, manifest_path=manifest_path
-            ) as snapshot:
-                phase = "preflight"
-                expected = _preflight(snapshot, contract_path, evidence)
-                if attestation_path.exists() or attestation_path.is_symlink():
-                    raise ProvisionError(
-                        f"attestation output already exists or is linked: {attestation_path}"
-                    )
-                lease.require("jlink", serial)
-                phase = "flash"
-                if recovery is not None:
-                    recovery["phase"] = phase
-                recovery_options = (
-                    {"recover_debugger": recover_debugger, "recovery_evidence": recovery}
-                    if recover_debugger is not None
-                    else {}
-                )
-                flash_dk_firmware(
-                    settings,
-                    confirmed_sha256,
-                    lease=lease,
-                    snapshot=snapshot,
-                    manifest_path=manifest_path,
-                    **recovery_options,
-                )
-                phase = "attestation"
-                lease.require("jlink", serial)
-                _attest_dk(settings, output_path=attestation_path, serial=serial, lease=lease)
-                installed = _validate_identity(
-                    _load_object(attestation_path, "installed attestation"), "installed attestation"
-                )
-                evidence["installed_identity"] = installed
-                phase = "contract_verify"
-                _assert_identity_matches(expected, installed)
-                outcome = "passed"
-                phase = "complete"
-    except Exception as error:
-        detail = f"{type(error).__name__}: {error}"
-        if recovery is not None and recovery.get("primary_detail") is None:
-            if recovery.get("cleanup_detail") is None:
-                recovery["primary_detail"] = detail
-            if phase != "flash":
-                recovery["phase"] = phase
+        attempt.phase = "lease"
+        lease = attempt.enter(owned_lease("jlink", serial, purpose="provision"), "lease_release")
+        evidence["device_identity"] = lease.identity
+        attempt.phase = "snapshot"
+        snapshot = attempt.enter(
+            snapshot_dk_firmware(settings, confirmed_sha256, manifest_path=manifest_path),
+            "snapshot_cleanup",
+        )
+        attempt.phase = "preflight"
+        expected = _preflight(snapshot, contract_path, evidence)
+        _preflight_output(attestation_path)
+        _ = verify_attestation_prerequisites(settings)
+        selected = _select_dk_port(settings, serial, lease)
+        attempt.phase = "flash"
+        if recovery is not None:
+            recovery["phase"] = attempt.phase
+        recovery_options = (
+            {"recover_debugger": recover_debugger, "recovery_evidence": recovery}
+            if recover_debugger is not None
+            else {}
+        )
+        flash_dk_firmware(
+            settings,
+            confirmed_sha256,
+            lease=lease,
+            snapshot=snapshot,
+            manifest_path=manifest_path,
+            **recovery_options,
+        )
+        attempt.phase = "attestation"
+        require_same_port(selected, _select_dk_port(settings, serial, lease), lease)
+        attestation = _attest_dk(
+            settings, output_path=attestation_path, selected=selected, lease=lease
+        )
+        # The output name is public. Only this lease's actual BTP reply can prove the flash.
+        installed = _validate_identity(attestation.as_document(), "installed attestation")
+        evidence["installed_identity"] = installed
+        attempt.phase = "contract_verify"
+        _assert_identity_matches(expected, installed)
+        require_same_port(selected, _select_dk_port(settings, serial, lease), lease)
 
-    report = write_json_report(
-        reports_root,
-        "firmware-provision-dk",
-        {
-            "schema_version": 1,
-            "started_at_utc": started_at.isoformat(),
-            "finished_at_utc": datetime.now(UTC).isoformat(),
-            "outcome": outcome,
-            "detail": detail,
-            "phase": phase,
-            "primary_detail": (
-                recovery.get("primary_detail")
-                if phase == "flash" and recovery is not None
-                else detail
-            ),
-            "cleanup_detail": recovery.get("cleanup_detail") if recovery is not None else None,
-            "proof": "post-flash installed-image attestation",
-            "contract": str(contract_path),
-            "attestation": str(attestation_path),
-            **evidence,
-        },
-    )
-    if outcome != "passed":
-        raise ProvisionError(f"DK provisioning failed closed: {detail}; report: {report}")
+    error = attempt.error
+    detail = attempt.detail
+    if error is not None and not isinstance(error, BaseExceptionGroup):
+        detail = f"{type(error).__name__}: {detail}"
+    if recovery is not None and error is not None:
+        if attempt.phase != "flash":
+            recovery["phase"] = attempt.phase
+        recovery.update(
+            primary_detail=attempt.primary_detail, cleanup_detail=attempt.cleanup_detail
+        )
+
+    with attempt.reporting():
+        report = write_json_report(
+            reports_root,
+            "firmware-provision-dk",
+            {
+                "schema_version": 1,
+                "started_at_utc": started_at.isoformat(),
+                "finished_at_utc": datetime.now(UTC).isoformat(),
+                "outcome": "passed" if error is None else "failure",
+                "detail": detail,
+                "phase": attempt.phase,
+                "primary_detail": attempt.primary_detail,
+                "cleanup_detail": attempt.cleanup_detail,
+                "proof": "post-flash installed-image attestation" if error is None else None,
+                "contract": str(contract_path),
+                "attestation": str(attestation_path),
+                **evidence,
+            },
+        )
+    if error is not None:
+        attempt.propagate_interruption()
+        message = f"DK provisioning failed closed: {detail}; report: {report}"
+        raise ProvisionError(message) from error
     print(f"DK provisioning passed; report: {report}")
     return report
 

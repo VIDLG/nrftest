@@ -1,21 +1,35 @@
 """Hardware-free snapshot integrity and borrowed physical ownership regressions."""
 
 import hashlib
+import io
 import json
 import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from intelhex import IntelHex
 
-from host.nrftest import resource_lease
-from host.nrftest.resource_lease import DeviceLease
 from host.nrftest.target_reset import TargetResetError
+from host.nrftest_fixture import resource_lease
+from host.nrftest_fixture.resource_lease import DeviceLease, ResourceLeaseError
 from tests.unit.test_firmware_image import multifunction_document
 from tools import flash_dk_firmware as flash
-from tools.build_firmware import NRF52840DK_TARGET
+from tools.build_firmware import ATTESTATION_SLOT_MARKER, ATTESTATION_ZERO_DIGEST, NRF52840DK_TARGET
 from tools.config import ResolvedValue
+
+
+def attested_hex(label: str) -> tuple[bytes, str]:
+    prefix = label.encode("ascii") + b"\x00" + ATTESTATION_SLOT_MARKER
+    suffix = b"\x00tail"
+    digest = hashlib.sha256(prefix + ATTESTATION_ZERO_DIGEST.encode() + suffix).hexdigest()
+    image = IntelHex()
+    image.frombytes(prefix + digest.encode() + suffix, offset=NRF52840DK_TARGET.application_start)
+    output = io.StringIO()
+    image.write_hex_file(output)
+    return output.getvalue().encode("ascii"), digest
 
 
 @dataclass
@@ -39,7 +53,7 @@ def snapshot_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SnapshotCa
     build_root = build_dir / NRF52840DK_TARGET.output_directory
     hex_path = build_root / "zephyr" / "zephyr.hex"
     hex_path.parent.mkdir(parents=True)
-    hex_bytes = b"mock HEX bytes; never sent to hardware\n"
+    hex_bytes, normalized = attested_hex("original")
     hex_path.write_bytes(hex_bytes)
     digest = hashlib.sha256(hex_bytes).hexdigest()
     manifest_path = build_root / "nrftest-build-manifest.json"
@@ -50,7 +64,10 @@ def snapshot_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SnapshotCa
                 "target": NRF52840DK_TARGET.name,
                 "board": NRF52840DK_TARGET.board,
                 "artifacts": [{"path": "zephyr/zephyr.hex", "sha256": digest}],
-                "attestation": {"installed_identity": {"image_id": "original"}},
+                "attestation": {
+                    "normalized_image_sha256": normalized,
+                    "installed_identity": {"image_id": "original", "image_sha256": normalized},
+                },
             }
         ),
         encoding="utf-8",
@@ -117,6 +134,54 @@ def test_multifunction_manifest_is_selected_and_snapshotted_without_hardware(
             == multifunction_document()["capabilities"]
         )
         assert snapshot.manifest["zephyr"]["source_audit"]["dirty"] is True
+
+
+def test_snapshot_rejects_duplicate_nested_json_before_programming(
+    snapshot_case: SnapshotCase,
+) -> None:
+    case = snapshot_case
+    content = case.manifest_path.read_bytes().replace(b'"sha256":', b'"sha256":"wrong","sha256":')
+    case.manifest_path.write_bytes(content)
+    with pytest.raises(flash.DkFlashError, match="duplicate JSON field: sha256"):
+        flash.flash_dk_firmware(case.settings, case.digest)
+
+
+@pytest.mark.parametrize("mutation", ["data", "slot", "missing-digest", "malformed"])
+def test_rehashed_hex_must_prove_attestation_before_programming(
+    snapshot_case: SnapshotCase, mutation: str
+) -> None:
+    case = snapshot_case
+    manifest = json.loads(case.manifest_path.read_bytes())
+    if mutation == "missing-digest":
+        del manifest["attestation"]["normalized_image_sha256"]
+    elif mutation == "malformed":
+        case.hex_path.write_bytes(b"invalid HEX")
+    else:
+        image = IntelHex(str(case.hex_path))
+        offset = 0 if mutation == "data" else len(b"original\x00" + ATTESTATION_SLOT_MARKER)
+        image[offset] ^= 1
+        image.write_hex_file(str(case.hex_path))
+    confirmed = hashlib.sha256(case.hex_path.read_bytes()).hexdigest()
+    manifest["artifacts"][0]["sha256"] = confirmed
+    case.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(flash.DkFlashError, match="attested DK HEX|normalized_image_sha256"):
+        flash.flash_dk_firmware(case.settings, confirmed)
+
+
+def test_unattested_transport_snapshot_does_not_require_an_attestation_slot(
+    snapshot_case: SnapshotCase,
+) -> None:
+    case = snapshot_case
+    image = IntelHex()
+    image.frombytes(b"transport only")
+    image.write_hex_file(str(case.hex_path))
+    digest = hashlib.sha256(case.hex_path.read_bytes()).hexdigest()
+    manifest = json.loads(case.manifest_path.read_bytes())
+    manifest["artifacts"][0]["sha256"] = digest
+    manifest["attestation"] = None
+    case.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with flash.snapshot_dk_firmware(case.settings, digest) as snapshot:
+        snapshot.verify(digest)
 
 
 def test_snapshot_cleanup_on_consumer_error(snapshot_case: SnapshotCase) -> None:
@@ -284,6 +349,130 @@ def test_invalid_borrowed_lease_rejects_before_snapshot_or_hardware(
         lease.release()
 
 
+def test_active_transport_blocks_flash_even_with_same_borrowed_lease(
+    snapshot_case: SnapshotCase,
+) -> None:
+    case = snapshot_case
+    with DeviceLease("jlink", "00123", purpose="BTP") as owner, owner.transport() as require:
+        with pytest.raises(flash.DkFlashError, match="active transport"):
+            flash.flash_dk_firmware(case.settings, case.digest, lease=owner)
+        require()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows locks open files against rename")
+def test_programmer_close_cannot_certify_a_replaced_lock(
+    snapshot_case: SnapshotCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = snapshot_case
+    programmer = Mock()
+    programmer.flash_hex.return_value = len(case.hex_bytes)
+    monkeypatch.setattr(flash, "PyLinkFirmwareProgrammer", lambda *_: programmer)
+    with DeviceLease("jlink", "123", purpose="borrowed") as owner:
+        programmer.close.side_effect = lambda: owner.path.rename(owner.path.with_suffix(".old"))
+        with pytest.raises(flash.DkFlashError) as caught:
+            flash.flash_dk_firmware(case.settings, case.digest, lease=owner)
+        assert caught.value.attempt.phase == "transport_release"
+        assert "not active" in caught.value.attempt.cleanup_detail
+    programmer.close.assert_called_once_with()
+    reports = Path(str(case.settings["reports_dir"].value)) / "firmware-flash-dk"
+    (report_path,) = reports.glob("*.json")
+    assert json.loads(report_path.read_bytes())["outcome"] == "environment-failure"
+
+
+@pytest.mark.parametrize("fail_close", [False, True])
+def test_interrupted_programming_is_reported_and_propagated_after_cleanup(
+    snapshot_case: SnapshotCase, monkeypatch: pytest.MonkeyPatch, fail_close: bool
+) -> None:
+    case = snapshot_case
+    programmer = Mock()
+    interrupted = KeyboardInterrupt("programming interrupted")
+    close_error = OSError("programmer close failed")
+    programmer.flash_hex.side_effect = interrupted
+    if fail_close:
+        programmer.close.side_effect = close_error
+    monkeypatch.setattr(flash, "PyLinkFirmwareProgrammer", lambda *_: programmer)
+    with pytest.raises(BaseExceptionGroup if fail_close else KeyboardInterrupt) as caught:
+        flash.flash_dk_firmware(case.settings, case.digest)
+    if fail_close:
+        assert caught.value.exceptions == (interrupted, close_error)
+    else:
+        assert caught.value is interrupted
+    programmer.close.assert_called_once_with()
+    reports = Path(str(case.settings["reports_dir"].value)) / "firmware-flash-dk"
+    (report_path,) = reports.glob("*.json")
+    report = json.loads(report_path.read_bytes())
+    assert report["outcome"] == "environment-failure"
+    assert "programming interrupted" in report["primary_detail"]
+    assert (report["cleanup_detail"] is not None) is fail_close
+    with DeviceLease("jlink", "123", purpose="after interruption"):
+        pass
+
+
+@pytest.mark.parametrize("primary", [KeyboardInterrupt("stop"), TargetResetError("flash failed")])
+def test_flash_report_failure_keeps_programmer_and_close_errors(
+    snapshot_case: SnapshotCase, monkeypatch: pytest.MonkeyPatch, primary: BaseException
+) -> None:
+    case = snapshot_case
+    programmer = Mock()
+    close = OSError("close failed")
+    reporting = flash.TelemetryError("report failed")
+    programmer.flash_hex.side_effect = primary
+    programmer.close.side_effect = close
+    monkeypatch.setattr(flash, "PyLinkFirmwareProgrammer", lambda *_: programmer)
+    monkeypatch.setattr(flash, "write_json_report", Mock(side_effect=reporting))
+    with pytest.raises(BaseExceptionGroup) as caught:
+        flash.flash_dk_firmware(case.settings, case.digest)
+    assert caught.value.exceptions == (primary, close, reporting)
+    programmer.close.assert_called_once()
+    with DeviceLease("jlink", "123", purpose="after reporting failure"):
+        pass
+
+
+def fail_cleanup(monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
+    if phase == "lease_release":
+
+        def fail_unlock(_stream):
+            raise OSError("injected unlock failure")
+
+        monkeypatch.setattr(
+            resource_lease.InterprocessFileLock, "_unlock", staticmethod(fail_unlock)
+        )
+    else:
+        assert phase == "snapshot_cleanup"
+
+        class FailingDirectory(flash.TemporaryDirectory):
+            def cleanup(self):
+                super().cleanup()
+                raise OSError("injected snapshot cleanup failure")
+
+        monkeypatch.setattr(flash, "TemporaryDirectory", FailingDirectory)
+
+
+@pytest.mark.parametrize("phase", ["snapshot_cleanup", "lease_release"])
+def test_standalone_flash_waits_for_owned_cleanup_before_success(
+    snapshot_case: SnapshotCase, monkeypatch: pytest.MonkeyPatch, capsys, phase: str
+) -> None:
+    case = snapshot_case
+    programmer = Mock()
+    programmer.flash_hex.return_value = 0
+    monkeypatch.setattr(flash, "PyLinkFirmwareProgrammer", lambda *_: programmer)
+    with monkeypatch.context() as faults:
+        fail_cleanup(faults, phase)
+        with pytest.raises(flash.DkFlashError, match="flash failed"):
+            flash.flash_dk_firmware(case.settings, case.digest)
+    programmer.close.assert_called_once_with()
+    reports = Path(str(case.settings["reports_dir"].value)) / "firmware-flash-dk"
+    (report_path,) = reports.glob("*.json")
+    report = json.loads(report_path.read_bytes())
+    assert report["outcome"] == "environment-failure"
+    assert report["phase"] == phase
+    assert report["primary_detail"] is None
+    assert "injected" in report["cleanup_detail"]
+    assert "command succeeded" not in capsys.readouterr().out
+    with DeviceLease("jlink", "123", purpose="after failure"):
+        pass
+
+
 @pytest.mark.parametrize("failure_stage", [None, "open", "snapshot", "flash", "reset"])
 @pytest.mark.parametrize("close_failure", [False, True])
 def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
@@ -300,12 +489,18 @@ def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
     failed = failure_stage is not None or close_failure
     caught: flash.DkFlashError | None = None
 
+    def assert_exclusive() -> None:
+        lease.require("jlink", "000123")
+        with pytest.raises(ResourceLeaseError, match="active transport"), lease.transport():
+            pytest.fail("competing transport admitted while programming")
+
     class Programmer:
         def __init__(self, library_path: Path, debugger_serial: int) -> None:
             assert debugger_serial == 123
+            assert_exclusive()
 
         def open(self) -> None:
-            lease.require("jlink", "000123")
+            assert_exclusive()
             events.append("open")
             case.hex_path.write_bytes(b"concurrent rebuild")
             case.manifest_path.write_text("{}", encoding="utf-8")
@@ -316,7 +511,7 @@ def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
                 snapshot.hex_path.write_bytes(b"private bytes changed during programmer open")
 
         def flash_hex(self, path: Path, address: int) -> int:
-            lease.require("jlink", "123")
+            assert_exclusive()
             events.append("flash")
             assert path == snapshot.hex_path
             assert path.read_bytes() == case.hex_bytes
@@ -329,7 +524,7 @@ def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
             return len(case.hex_bytes)
 
         def close(self) -> None:
-            lease.require("jlink", "123")
+            assert_exclusive()
             events.append("close")
             if close_failure:
                 raise cleanup_error
@@ -345,7 +540,8 @@ def test_flash_uses_private_snapshot_and_preserves_borrowed_lease(
                         case.settings, case.digest, lease=lease, snapshot=snapshot
                     )
                 caught = failure.value
-            lease.require("jlink", "123")
+            with lease.transport() as require:
+                require()
             assert snapshot.hex_path.exists()
         assert not snapshot.hex_path.parent.exists()
     if failure_stage in {"open", "snapshot"}:
@@ -420,10 +616,14 @@ def _write_image(case: SnapshotCase, image_id: str, *, same_hex: bool = False) -
     root = build_dir / "images" / image_id
     hex_path = root / "zephyr" / "zephyr.hex"
     hex_path.parent.mkdir(parents=True)
-    hex_bytes = case.hex_bytes if same_hex else case.hex_bytes + image_id.encode("utf-8")
+    manifest = json.loads(case.manifest_path.read_bytes())
+    hex_bytes = case.hex_bytes
+    if not same_hex:
+        hex_bytes, normalized = attested_hex(image_id)
+        manifest["attestation"]["normalized_image_sha256"] = normalized
+        manifest["attestation"]["installed_identity"]["image_sha256"] = normalized
     hex_path.write_bytes(hex_bytes)
     digest = hashlib.sha256(hex_bytes).hexdigest()
-    manifest = json.loads(case.manifest_path.read_bytes())
     manifest["artifacts"][0]["sha256"] = digest
     manifest["attestation"]["installed_identity"]["image_id"] = image_id
     manifest_path = root / "nrftest-build-manifest.json"

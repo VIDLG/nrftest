@@ -18,9 +18,9 @@ from tests.unit.test_firmware_image import (
     multifunction_document,
     multifunction_profile_document,
     write_fault_source_tree,
+    write_sparse_dk_image,
 )
 from tools import build_firmware as firmware
-from tools.blehub_fixture_policy import MULTIFUNCTION_SETTINGS
 from tools.build_firmware import (
     ATTESTATION_SLOT_MARKER,
     ATTESTATION_ZERO_DIGEST,
@@ -35,6 +35,7 @@ from tools.build_firmware import (
     parse_dotconfig,
     validate_attestation_config,
     validate_attested_artifacts,
+    validate_attested_hex_snapshot,
     validate_flash_segments,
     validate_required_config,
 )
@@ -45,6 +46,7 @@ from tools.firmware_image import (
     REGRESSION_SETTING,
     FirmwareImageRequest,
 )
+from tools.multifunction_fixture_policy import MULTIFUNCTION_SETTINGS
 from tools.setup_host_tools import load_dtc_pin, managed_dtc_path
 from tools.setup_upstream import SetupError
 
@@ -108,7 +110,7 @@ def test_unaudited_manifest_does_not_claim_clean_release(tmp_path: Path) -> None
 
     profile = tmp_path / "profile.conf"
     profile.write_text("profile", encoding="utf-8")
-    generated = tmp_path / "blehub-attestation.conf"
+    generated = tmp_path / "fixture-attestation.conf"
     generated.write_text("generated", encoding="utf-8")
     manifest_path = _write_manifest(
         tmp_path,
@@ -168,13 +170,98 @@ def test_flashable_hex_must_match_attested_binary(tmp_path: Path) -> None:
         validate_attested_artifacts(tmp_path, NRF52840DK_TARGET, "ab" * 32)
 
 
+def test_final_dk_snapshot_uses_erased_padding_only_for_internal_gaps(tmp_path: Path) -> None:
+    digest = write_sparse_dk_image(tmp_path)
+    raw = (tmp_path / "zephyr/zephyr.hex").read_bytes()
+    assert validate_attested_hex_snapshot(raw, digest) is None
+    assert validate_attested_artifacts(tmp_path, NRF52840DK_TARGET, digest) == digest
+    binary = tmp_path / "zephyr/zephyr.bin"
+    content = binary.read_bytes()
+    binary.write_bytes(content[:4] + b"\x00" + content[5:])
+    with pytest.raises(FirmwareBuildError, match="HEX does not match"):
+        validate_attested_artifacts(tmp_path, NRF52840DK_TARGET, digest)
+
+
+@pytest.mark.parametrize("change", ["start", "end", "extra", "outside", "uicr", "data", "slot"])
+def test_attested_dk_checks_the_complete_hex_map(tmp_path: Path, change: str) -> None:
+    digest = write_sparse_dk_image(tmp_path)
+    path = tmp_path / "zephyr/zephyr.hex"
+    image = IntelHex(str(path))
+    if change == "start":
+        del image[0]
+    elif change == "end":
+        del image[image.maxaddr()]
+    elif change == "data":
+        image[1] = 0
+    elif change == "slot":
+        image.puts(16 + len(ATTESTATION_SLOT_MARKER), b"0" * 64)
+    else:
+        image[{"extra": 0x80000, "outside": 0x100000, "uicr": 0x10001000}[change]] = 0xFF
+    image.write_hex_file(str(path))
+    with pytest.raises(FirmwareBuildError):
+        validate_attested_artifacts(tmp_path, NRF52840DK_TARGET, digest)
+    with pytest.raises(FirmwareBuildError):
+        validate_attested_hex_snapshot(path.read_bytes(), digest)
+
+
+@pytest.mark.parametrize("name", ["zephyr.hex", "zephyr.bin"])
+def test_attested_snapshot_rejects_replacement_at_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    digest = write_sparse_dk_image(tmp_path)
+    path = tmp_path / "zephyr" / name
+    real_open = os.open
+
+    def replace_at_open(selected: Path, flags: int) -> int:
+        if selected == path:
+            original = path.rename(tmp_path / name)
+            path.symlink_to(original)
+        return real_open(selected, flags)
+
+    monkeypatch.setattr(os, "open", replace_at_open)
+    with pytest.raises(FirmwareBuildError, match="unable to read|changed during snapshot|linked"):
+        validate_attested_artifacts(tmp_path, NRF52840DK_TARGET, digest)
+    assert path.is_symlink()
+
+
+@pytest.mark.parametrize("slot", [ATTESTATION_ZERO_DIGEST, "A" * 64, "a" * 63, "a" * 64])
+def test_final_hex_rejects_placeholder_invalid_or_copied_digest(tmp_path: Path, slot: str) -> None:
+    _write_artifacts(tmp_path, slot)
+    with pytest.raises(FirmwareBuildError, match="slot|normalized"):
+        validate_attested_hex_snapshot((tmp_path / "zephyr/zephyr.hex").read_bytes(), slot)
+
+
+def test_final_hex_rejects_duplicate_marker_and_ignored_records(tmp_path: Path) -> None:
+    digest = write_sparse_dk_image(tmp_path)
+    path = tmp_path / "zephyr/zephyr.hex"
+    raw = path.read_bytes()
+    for invalid in (raw + raw, raw.split(b":00000001FF")[0]):
+        with pytest.raises(FirmwareBuildError, match="EOF"):
+            validate_attested_hex_snapshot(invalid, digest)
+    image = IntelHex(str(path))
+    image.puts(256, ATTESTATION_SLOT_MARKER + digest.encode())
+    image.write_hex_file(str(path))
+    with pytest.raises(FirmwareBuildError, match="exactly once"):
+        validate_attested_hex_snapshot(path.read_bytes(), digest)
+
+
+@pytest.mark.parametrize("bad", [b"\xff", b":0000000100\n", b":0100000000FF\n" * 2])
+def test_hex_parse_errors_are_build_errors(tmp_path: Path, bad: bytes) -> None:
+    path = tmp_path / "broken.hex"
+    path.write_bytes(bad)
+    with pytest.raises(FirmwareBuildError, match="Intel HEX"):
+        firmware.flash_segments_from_hex(path)
+    with pytest.raises(FirmwareBuildError, match="Intel HEX"):
+        validate_attested_hex_snapshot(bad, "ab" * 32)
+
+
 @pytest.mark.parametrize(
     ("symbol", "replacement"),
     [
         ("CONFIG_BTTESTER_ATT_FAULT", "n"),
         ("CONFIG_BT_EATT", "y"),
-        ("CONFIG_BTTESTER_BLEHUB_PROFILE_ID", chr(34) + "wrong-profile" + chr(34)),
-        ("CONFIG_BTTESTER_BLEHUB_CAPABILITY_0", chr(34) + "diagnostic-btp" + chr(34)),
+        ("CONFIG_BTTESTER_FIXTURE_PROFILE_ID", chr(34) + "wrong-profile" + chr(34)),
+        ("CONFIG_BTTESTER_FIXTURE_CAPABILITY_0", chr(34) + "diagnostic-btp" + chr(34)),
     ],
 )
 def test_resolved_attestation_profile_must_match_all_requested_settings(
@@ -221,7 +308,9 @@ def test_failed_rebuild_invalidates_previous_success(
         )
     else:
         monkeypatch.setattr(
-            firmware, "verify_upstream" if failure_stage == "upstream" else "_run_build", fail
+            firmware,
+            "verify_firmware_sources" if failure_stage == "upstream" else "_run_build",
+            fail,
         )
     with pytest.raises(FirmwareBuildError):
         firmware.build_firmware(
@@ -229,6 +318,27 @@ def test_failed_rebuild_invalidates_previous_success(
         )
     assert not manifest.exists()
     assert not calls
+
+
+def test_development_rejects_declared_build_before_preflight_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    declaration, profile = _image_inputs(tmp_path)
+    calls = _mock_builder(tmp_path, monkeypatch, declaration, profile)
+    settings = {**_build_settings(tmp_path), "source_mode": ResolvedValue("development", "test")}
+    old = tmp_path / "build/images/nrf-multifunction-rf-v2-a/nrftest-build-manifest.json"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"previous success")
+    verify = Mock()
+    monkeypatch.setattr(firmware, "verify_firmware_sources", verify)
+    with pytest.raises(FirmwareBuildError, match="source_mode=release"):
+        firmware.build_firmware(settings, image_declaration=declaration, rf_profile=profile)
+    verify.assert_not_called()
+    assert not old.exists() and not calls
+    transport = firmware.build_firmware(settings, NRF52840DK_TARGET.name)
+    audit = json.loads(transport.read_bytes())["zephyr"]["source_audit"]
+    assert audit["evidence"] == "development-input-audit"
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("second_slot", [None, ATTESTATION_ZERO_DIGEST, "cd" * 32])
@@ -273,7 +383,7 @@ def test_attestation_profile_rejects_old_tester_source_before_build(
     application.mkdir()
     _ = (application / "Kconfig").write_text("config BTTESTER_OTHER\n", encoding="utf-8")
     profile = tmp_path / "profile.conf"
-    profile.write_text('CONFIG_BTTESTER_BLEHUB_ATTESTATION="y"\n', encoding="utf-8")
+    profile.write_text('CONFIG_BTTESTER_FIXTURE_ATTESTATION="y"\n', encoding="utf-8")
 
     with pytest.raises(FirmwareBuildError, match="missing Zephyr Tester Kconfig symbols"):
         _require_attestation_symbols(application, profile)
@@ -283,12 +393,12 @@ def test_attestation_preflight_accepts_menuconfig_declarations(tmp_path: Path) -
     application = tmp_path / "tester"
     application.mkdir()
     (application / "Kconfig").write_text(
-        "menuconfig BTTESTER_BLEHUB_ATTESTATION\nconfig BTTESTER_ATT_FAULT\n",
+        "menuconfig BTTESTER_FIXTURE_ATTESTATION\nconfig BTTESTER_ATT_FAULT\n",
         encoding="utf-8",
     )
     profile = tmp_path / "profile.conf"
     profile.write_text(
-        "CONFIG_BTTESTER_BLEHUB_ATTESTATION=y\nCONFIG_BTTESTER_ATT_FAULT=y\n",
+        "CONFIG_BTTESTER_FIXTURE_ATTESTATION=y\nCONFIG_BTTESTER_ATT_FAULT=y\n",
         encoding="utf-8",
     )
     _require_attestation_symbols(application, profile)
@@ -298,7 +408,9 @@ def test_dk_profile_does_not_require_the_pca10059_bootloader() -> None:
     assert "CONFIG_BOARD_HAS_NRF5_BOOTLOADER" not in DK_REQUIRED_CONFIG
     assert NRF52840DK_TARGET.application_start == 0
     assert NRF52840DK_TARGET.output_directory == "nrf52840dk-tester"
-    assert validate_flash_segments([(0x0, 0x2000)], NRF52840DK_TARGET) == [(0x0, 0x2000)]
+    assert validate_flash_segments([(0, 0x2000), (0x10001000, 0x10001010)], NRF52840DK_TARGET) == [
+        (0, 0x2000)
+    ]
 
 
 def test_generated_config_and_flash_preserve_bootloader_boundaries(tmp_path: Path) -> None:
@@ -399,10 +511,12 @@ def _mock_builder(
         values = dict(DK_REQUIRED_CONFIG)
         if staging is not None:
             values.update(parse_dotconfig(staging))
+        if values.get("CONFIG_BTTESTER_NOTIFY_OBSERVATION") == "y":
+            values["CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER"] = "y"
         calls.append((build_root, staging, dict(values)))
         if on_build is not None:
             on_build(len(calls), values)
-        slot = json.loads(values.get("CONFIG_BTTESTER_BLEHUB_IMAGE_SHA256", '"' + "0" * 64 + '"'))
+        slot = json.loads(values.get("CONFIG_BTTESTER_FIXTURE_IMAGE_SHA256", '"' + "0" * 64 + '"'))
         _write_artifacts(build_root, slot)
         (build_root / "zephyr" / ".config").write_text(
             "\n".join(
@@ -412,7 +526,7 @@ def _mock_builder(
             encoding="utf-8",
         )
 
-    monkeypatch.setattr(firmware, "verify_upstream", lambda *_args: None)
+    monkeypatch.setattr(firmware, "verify_firmware_sources", lambda *_args: 1)
     monkeypatch.setattr(firmware, "verify_host_tools", lambda *_args: None)
     monkeypatch.setattr(firmware, "_build_environment", lambda *_args: {})
     monkeypatch.setattr(firmware, "_run_build", run_build)
@@ -471,7 +585,7 @@ def test_declaration_two_pass_build_uses_exact_input_snapshots(
     assert manifest_path == build_root / "nrftest-build-manifest.json"
     assert len(calls) == 2
     first_values, second_values = calls[0][2], calls[1][2]
-    digest_symbol = "CONFIG_BTTESTER_BLEHUB_IMAGE_SHA256"
+    digest_symbol = "CONFIG_BTTESTER_FIXTURE_IMAGE_SHA256"
     assert {**first_values, digest_symbol: second_values[digest_symbol]} == second_values
     assert json.loads(first_values[digest_symbol]) == ATTESTATION_ZERO_DIGEST
     manifest = json.loads(manifest_path.read_bytes())
@@ -505,7 +619,7 @@ def test_declaration_two_pass_build_uses_exact_input_snapshots(
 
 @pytest.mark.parametrize("failure_pass", [1, 2])
 @pytest.mark.parametrize("setting", ["CONFIG_BT_MAX_CONN", "CONFIG_BT_EATT", REGRESSION_SETTING])
-def test_non_blehub_fault_build_cannot_bypass_resolved_safety(
+def test_caller_owned_fault_build_cannot_bypass_resolved_safety(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_pass: int, setting: str
 ) -> None:
     document, profile_document = caller_owned_documents(fault=True)
@@ -561,13 +675,16 @@ def test_compiled_notification_capability_truth_in_each_pass(
 ) -> None:
     declaration, profile = _image_inputs(tmp_path)
     document = multifunction_document("a")
-    if observed:
-        document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
-        document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
+    if not observed:
+        document["capabilities"] = [
+            cap for cap in document["capabilities"] if cap != NOTIFICATION_OBSERVATION_CAPABILITY
+        ]
+        for key, _ in NOTIFICATION_OBSERVATION_SETTINGS:
+            document["settings"].pop(key, None)
     declaration.write_text(json.dumps(document), encoding="utf-8")
 
     def resolve(call: int, values: dict[str, str]) -> None:
-        # Kconfig defaults from the original installed transport remain y/1.
+        # Kconfig defaults from the installed transport remain y/1.
         values.update(
             {
                 "CONFIG_BT_GATT_NOTIFY_MULTIPLE": "y",
@@ -580,11 +697,11 @@ def test_compiled_notification_capability_truth_in_each_pass(
             return
         if mutation == "capability":
             if observed:
-                values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT"] = "11"
-                values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_11"] = '""'
+                values["CONFIG_BTTESTER_FIXTURE_CAPABILITY_COUNT"] = "14"
+                values["CONFIG_BTTESTER_FIXTURE_CAPABILITY_14"] = '""'
             else:
-                values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT"] = "12"
-                values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_11"] = json.dumps(
+                values["CONFIG_BTTESTER_FIXTURE_CAPABILITY_COUNT"] = "15"
+                values["CONFIG_BTTESTER_FIXTURE_CAPABILITY_14"] = json.dumps(
                     NOTIFICATION_OBSERVATION_CAPABILITY
                 )
         elif mutation == "tester":
@@ -620,21 +737,25 @@ def test_compiled_notification_capability_truth_in_each_pass(
 
 def test_observer_request_rejects_source_missing_the_optional_tester_symbol(tmp_path: Path) -> None:
     declaration, profile = _image_inputs(tmp_path)
+    base = multifunction_document("a")
+    base["capabilities"] = [
+        cap for cap in base["capabilities"] if cap != NOTIFICATION_OBSERVATION_CAPABILITY
+    ]
+    for key, _ in NOTIFICATION_OBSERVATION_SETTINGS:
+        base["settings"].pop(key, None)
+    declaration.write_text(json.dumps(base), encoding="utf-8")
     request = FirmwareImageRequest.load(declaration, profile)
     generated = tmp_path / "rendered.conf"
     application = tmp_path / "tester"
     application.mkdir()
-    # Original source supports the eleven-capability image but not the optional observer.
+    # This source exposes only the base image symbols without notification observation.
     generated.write_text(request.render_attestation_config(), encoding="utf-8")
     symbols = parse_dotconfig(generated)
     (application / "Kconfig").write_text(
         "\n".join("config " + name.removeprefix("CONFIG_") for name in symbols), encoding="utf-8"
     )
     _require_attestation_symbols(application, generated)
-    document = multifunction_document("a")
-    document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
-    document["settings"].update(NOTIFICATION_OBSERVATION_SETTINGS)
-    declaration.write_text(json.dumps(document), encoding="utf-8")
+    declaration.write_text(json.dumps(multifunction_document("a")), encoding="utf-8")
     generated.write_text(
         FirmwareImageRequest.load(declaration, profile).render_attestation_config(),
         encoding="utf-8",
@@ -657,11 +778,9 @@ def test_compiled_observer_cannot_lie_even_with_matching_rendered_profile(
     values.update(dict(NOTIFICATION_OBSERVATION_SETTINGS))
     values["CONFIG_BTTESTER_NOTIFY_OBSERVATION"] = "y" if enabled else "n"
     values["CONFIG_BT_TESTING_ATT_NOTIFY_OBSERVER"] = "y" if enabled else "n"
-    if not enabled:
-        values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_COUNT"] = "12"
-        values["CONFIG_BTTESTER_BLEHUB_CAPABILITY_11"] = json.dumps(
-            NOTIFICATION_OBSERVATION_CAPABILITY
-        )
+    if enabled:
+        values["CONFIG_BTTESTER_FIXTURE_CAPABILITY_COUNT"] = "14"
+        values["CONFIG_BTTESTER_FIXTURE_CAPABILITY_14"] = '""'
     # Mirror the forgery in the generated profile to exercise truth, not simple equality.
     generated.write_text(
         "\n".join(f"{key}={value}" for key, value in values.items()), encoding="utf-8"
@@ -681,10 +800,10 @@ def test_multifunction_two_pass_build_preserves_exact_identity_and_source_audit(
     manifest = json.loads(manifest_path.read_bytes())
     assert len(calls) == 2
     assert manifest["image_request"]["fixture_role"] == "multifunction-rf"
-    assert (
-        manifest["attestation"]["installed_identity"]["capabilities"]
-        == multifunction_document()["capabilities"]
-    )
+    identity = manifest["attestation"]["installed_identity"]
+    assert identity["profile_id"] == "nrf52840-multifunction-v2-b"
+    assert identity["local_name"] == "RF-Test-B"
+    assert identity["capabilities"] == multifunction_document()["capabilities"]
     audit = manifest["zephyr"]["source_audit"]
     assert audit["dirty"] is False
     assert audit["evidence"] == "clean-input-audit"
@@ -861,6 +980,9 @@ def test_image_build_rejects_existing_linked_output_without_writes(
     else:
         link = build_root / "rf-profile.json"
         destination = sentinel
+    old = build_root / "nrftest-build-manifest.json"
+    if location in {"config", "snapshot"}:
+        old.write_bytes(b"previous success")
     try:
         link.symlink_to(destination, target_is_directory=destination.is_dir())
     except OSError:
@@ -871,6 +993,18 @@ def test_image_build_rejects_existing_linked_output_without_writes(
         )
     assert sentinel.read_bytes() == b"must not change"
     assert link.is_symlink()
+    if location in {"config", "snapshot"}:
+        assert not old.exists()
+
+
+def test_replaced_hard_link_is_rejected_before_truncation(tmp_path: Path) -> None:
+    external = tmp_path / "external"
+    external.write_bytes(b"unchanged")
+    output = tmp_path / "fixture-attestation.conf"
+    output.hardlink_to(external)
+    with pytest.raises(FirmwareBuildError, match="linked"):
+        firmware._safe_write(output, b"new candidate")
+    assert external.read_bytes() == b"unchanged"
 
 
 @pytest.mark.parametrize("preexisting", [False, True])
@@ -918,7 +1052,7 @@ def test_two_pass_build_accepts_generated_syscall_links(
         "zephyr/zephyr.elf",
         "zephyr/zephyr.hex",
         "zephyr/zephyr.bin",
-        "blehub-attestation.conf",
+        "fixture-attestation.conf",
         "nrftest-build-manifest.json",
         "image-declaration.json",
         "rf-profile.json",
@@ -971,7 +1105,9 @@ def test_invalid_image_request_fails_before_any_build(
         document["board"] = "unsupported/board"
     declaration.write_text(json.dumps(document), encoding="utf-8")
     monkeypatch.setattr(
-        firmware, "verify_upstream", lambda *_args: pytest.fail("preflight should fail first")
+        firmware,
+        "verify_firmware_sources",
+        lambda *_args: pytest.fail("preflight should fail first"),
     )
     with pytest.raises(FirmwareBuildError):
         firmware.build_firmware(
@@ -1099,7 +1235,7 @@ def test_images_a_b_and_unattested_transport_outputs_are_isolated(
     def fail(*_args: object) -> None:
         raise SetupError("upstream verification failed")
 
-    monkeypatch.setattr(firmware, "verify_upstream", fail)
+    monkeypatch.setattr(firmware, "verify_firmware_sources", fail)
     with pytest.raises(SetupError):
         firmware.build_firmware(settings, image_declaration=declaration_a, rf_profile=profile_a)
     assert not a.exists()
@@ -1153,11 +1289,8 @@ def test_candidate_build_keeps_setup_clean_gate_for_untracked_read_hold(
         staticmethod(lambda path: repository),
     )
     monkeypatch.setattr(setup_upstream, "_require_commands", lambda: None)
-    monkeypatch.setattr(firmware, "verify_upstream", setup_upstream.verify_upstream)
-    settings = {
-        **_build_settings(tmp_path),
-        "autopts_root": ResolvedValue(str(tmp_path / "autopts"), "test"),
-    }
+    monkeypatch.setattr(firmware, "verify_firmware_sources", setup_upstream.verify_firmware_sources)
+    settings = _build_settings(tmp_path)
     root = tmp_path / "build/images/nrf-multifunction-rf-v2-a"
     root.mkdir(parents=True)
     manifest = root / "nrftest-build-manifest.json"
@@ -1166,6 +1299,86 @@ def test_candidate_build_keeps_setup_clean_gate_for_untracked_read_hold(
         firmware.build_firmware(settings, image_declaration=declaration, rf_profile=profile)
     assert not calls
     assert not manifest.exists()
+
+
+def test_firmware_rechecks_west_before_publishing_without_autopts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import setup_upstream
+
+    pins = firmware.load_upstream_pins()
+    declaration, profile = _image_inputs(tmp_path)
+    zephyr = Mock(
+        origin_url=pins.zephyr.repository, head_sha=pins.zephyr.commit, status_porcelain=""
+    )
+    module = Mock(head_sha="locked", status_porcelain="")
+    module.resolve.return_value = "locked"
+
+    def change_module(pass_number: int, _values: dict[str, str]) -> None:
+        if pass_number == 2:
+            module.status_porcelain = " M module.c"
+
+    calls = _mock_builder(tmp_path, monkeypatch, declaration, profile, change_module)
+    workspace = tmp_path / "west-workspace"
+    (workspace / setup_upstream.SOURCES_READY_MARKER).write_text(
+        f"zephyr={pins.zephyr.commit}\n", encoding="utf-8"
+    )
+    repositories = {
+        tmp_path / "zephyr": zephyr,
+        workspace / "zephyr": zephyr,
+        workspace / "hal": module,
+    }
+    monkeypatch.setattr(
+        setup_upstream.GitRepository, "open", staticmethod(repositories.__getitem__)
+    )
+    monkeypatch.setattr(setup_upstream, "_require_commands", lambda: None)
+    monkeypatch.setattr(
+        setup_upstream, "_capture", Mock(return_value=f"hal|{workspace / 'hal'}|pin")
+    )
+    monkeypatch.setattr(setup_upstream, "_validate_sdk", Mock())
+    monkeypatch.setattr(firmware, "verify_firmware_sources", setup_upstream.verify_firmware_sources)
+
+    with pytest.raises(SetupError, match="West project hal contains local changes"):
+        firmware.build_firmware(
+            _build_settings(tmp_path), image_declaration=declaration, rf_profile=profile
+        )
+    assert len(calls) == 2
+    assert module.resolve.call_count == 2
+    assert not (calls[0][0] / "nrftest-build-manifest.json").exists()
+
+
+@pytest.mark.parametrize("mutation", ["extra", "changed-pair", "linked"])
+def test_manifest_rechecks_final_artifacts_after_source_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    declaration, profile = _image_inputs(tmp_path)
+    calls = _mock_builder(tmp_path, monkeypatch, declaration, profile)
+
+    def late_change(*_args: object) -> None:
+        if len(calls) != 2:
+            return
+        directory = calls[-1][0] / "zephyr"
+        path = directory / "zephyr.hex"
+        if mutation == "linked":
+            original = path.rename(tmp_path / "saved.hex")
+            path.symlink_to(original)
+            return
+        image = IntelHex(str(path))
+        if mutation == "extra":
+            image[0x10001000] = 1
+        else:
+            binary = directory / "zephyr.bin"
+            binary.write_bytes(b"X" + binary.read_bytes()[1:])
+            image[0] = ord("X")
+        image.write_hex_file(str(path))
+
+    monkeypatch.setattr(firmware, "verify_firmware_sources", late_change)
+    with pytest.raises(FirmwareBuildError, match="HEX|normalized|linked"):
+        firmware.build_firmware(
+            _build_settings(tmp_path), image_declaration=declaration, rf_profile=profile
+        )
+    assert len(calls) == 2
+    assert not (calls[0][0] / "nrftest-build-manifest.json").exists()
 
 
 def test_two_pass_build_rejects_normalized_content_drift(

@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from host.nrftest import resource_lease
-from host.nrftest.resource_lease import (
+from host.nrftest_fixture import resource_lease
+from host.nrftest_fixture.resource_lease import (
     DeviceLease,
     ResourceLeaseError,
     canonical_identity,
@@ -30,6 +30,39 @@ def test_physical_aliases_conflict_but_distinct_dks_do_not(
     with DeviceLease("jlink", "123", purpose="recovery"):
         pass
     assert owner.path.is_file()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="open lock file cannot be renamed on Windows")
+def test_replaced_lock_file_invalidates_borrowers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resource_lease, "RESOURCE_LOCK_ROOT", tmp_path)
+    with DeviceLease("jlink", "123", purpose="original") as owner:
+        owner.path.rename(tmp_path / "retired.lock")
+        with DeviceLease("jlink", "00123", purpose="replacement") as other:
+            with pytest.raises(ResourceLeaseError, match="not active"):
+                owner.require("jlink", "123")
+            other.require("jlink", "123")
+
+
+def test_interrupted_pid_publication_does_not_leak_a_kernel_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resource_lease, "RESOURCE_LOCK_ROOT", tmp_path)
+    owner = DeviceLease("jlink", "123", purpose="interrupted owner")
+    interrupted = KeyboardInterrupt("PID publication")
+
+    def interrupt() -> int:
+        raise interrupted
+
+    with monkeypatch.context() as scope:
+        scope.setattr(resource_lease.os, "getpid", interrupt)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            owner.acquire()
+    assert caught.value is interrupted
+    assert not owner.active
+    with DeviceLease("jlink", "123", purpose="replacement") as replacement:
+        assert replacement.active
 
 
 def test_nonreentrant_and_failure_scope_releases_kernel_lock(
@@ -65,9 +98,10 @@ def test_broker_conflicts_with_native_lease_and_releases_on_pipe_eof(
 ) -> None:
     monkeypatch.setattr(resource_lease, "RESOURCE_LOCK_ROOT", tmp_path)
     script = (
-        "from pathlib import Path; from host.nrftest import resource_lease as r; "
+        "from pathlib import Path; from host.nrftest_fixture import resource_lease as r; "
+        "from host.nrftest.resource_lease import main; "
         f"r.RESOURCE_LOCK_ROOT=Path({str(tmp_path)!r}); "
-        "raise SystemExit(r.main())"
+        "raise SystemExit(main())"
     )
     command = [
         sys.executable,

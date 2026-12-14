@@ -5,14 +5,31 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
-VERSION = "9.80"
+MIN_VERSION = (9, 80)
 PACKAGE_ID = "com.segger.pkg.JLink"
-INSTALL_DIR = Path("/Applications/SEGGER/JLink_V980")
+SEGGER_ROOT = Path("/Applications/SEGGER")
+_VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.[0-9A-Za-z]+)*$")
+
+
+def _parse_version(raw: str) -> tuple[int, int] | None:
+    match = _VERSION_RE.match(raw.strip().rstrip("."))
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _install_dir_for(version_str: str) -> Path:
+    parsed = _parse_version(version_str)
+    if parsed is None:
+        raise RuntimeError(f"unrecognized SEGGER J-Link version: {version_str!r}")
+    major, minor = parsed
+    return SEGGER_ROOT / f"JLink_V{major}{minor:02d}"
 
 
 def _pkgutil(*args: str) -> dict[str, str]:
@@ -23,24 +40,33 @@ def _pkgutil(*args: str) -> dict[str, str]:
 
 
 def verify() -> Path:
-    """Check the official PKG receipt and its owned, executable Commander binary."""
+    """Check the official PKG receipt (>= MIN_VERSION) and its owned Commander binary."""
     if platform.system() != "Darwin":
         raise RuntimeError("SEGGER J-Link PKG verification requires macOS")
     receipt = _pkgutil("--pkg-info", PACKAGE_ID)
-    if receipt.get("package-id") != PACKAGE_ID or receipt.get("version", "").rstrip(".") != VERSION:
-        raise RuntimeError(f"expected installed SEGGER {PACKAGE_ID} version {VERSION}")
-    expected = INSTALL_DIR / "JLinkExe"
+    installed_version = receipt.get("version", "").rstrip(".")
+    parsed = _parse_version(installed_version)
+    if receipt.get("package-id") != PACKAGE_ID or parsed is None or parsed < MIN_VERSION:
+        min_text = f"{MIN_VERSION[0]}.{MIN_VERSION[1]:02d}"
+        raise RuntimeError(
+            f"expected installed SEGGER {PACKAGE_ID} version >= {min_text} "
+            f"(got {installed_version!r})"
+        )
+    expected = _install_dir_for(installed_version) / "JLinkExe"
     executable = shutil.which("JLinkExe")
     candidate = Path(executable) if executable else expected
-    if not candidate.is_file() or candidate.resolve() != expected:
+    if not candidate.is_file() or candidate.resolve() != expected.resolve():
         raise RuntimeError(f"expected JLinkExe from official PKG at {expected}")
     if not os.access(expected, os.X_OK):
         raise RuntimeError(f"JLinkExe is not executable: {expected}")
     owner = _pkgutil("--file-info", str(expected))
-    if owner.get("pkgid") != PACKAGE_ID or owner.get("pkg-version", "").rstrip(".") != VERSION:
-        raise RuntimeError("JLinkExe is not owned by the pinned SEGGER PKG receipt")
+    if (
+        owner.get("pkgid") != PACKAGE_ID
+        or owner.get("pkg-version", "").rstrip(".") != installed_version
+    ):
+        raise RuntimeError("JLinkExe is not owned by the installed SEGGER PKG receipt")
     print(f"jlink_executable={expected}")
-    print(f"jlink_pkg_version={VERSION}")
+    print(f"jlink_pkg_version={installed_version}")
     return expected
 
 

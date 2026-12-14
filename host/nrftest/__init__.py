@@ -1,25 +1,15 @@
-"""Cross-platform host-side support for the nrftest BLE Peripheral fixture."""
+"""Cross-platform host-side tooling for the nrftest BLE Peripheral fixture."""
 
-from host.nrftest.fixture import (
-    DisconnectObservation,
-    DisconnectTrigger,
-    DoctorSnapshot,
-    FixtureEnvironment,
-    FixtureError,
-    PeripheralFixture,
-)
-from host.nrftest.profile import PeripheralProfile
-from host.nrftest.subscription import CccObservation, SubscriptionMode, ValueUpdateObservation
+from host.nrftest.serial_port import SerialIdentity, SerialPortError, select_application_port
+from host.nrftest.target_reset import TargetResetError, TargetResetResult
+from host.nrftest.telemetry import TelemetryError, write_json_report
 
 __all__ = [
-    "CccObservation",
-    "DisconnectObservation",
-    "DisconnectTrigger",
-    "DoctorSnapshot",
-    "FixtureEnvironment",
-    "FixtureError",
-    "PeripheralFixture",
-    "PeripheralProfile",
-    "SubscriptionMode",
-    "ValueUpdateObservation",
+    "SerialIdentity",
+    "SerialPortError",
+    "TargetResetError",
+    "TargetResetResult",
+    "TelemetryError",
+    "select_application_port",
+    "write_json_report",
 ]

@@ -5,9 +5,9 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from host.nrftest.autopts_adapter import (
-    AutoPtsAdapterError,
+from host.nrftest.serial_port import (
     SerialIdentity,
+    SerialPortError,
     identity_document,
     select_application_port,
 )
@@ -15,9 +15,13 @@ from host.nrftest.target_reset import (
     PyLinkTargetResetDriver,
     TargetResetError,
     TargetResetResult,
+    pca10059_serial,
+    require_reset_identity,
     reset_target_and_rediscover,
+    reset_transports,
 )
 from host.nrftest.telemetry import TelemetryError, write_json_report
+from host.nrftest_fixture.resource_lease import ResourceLeaseError, canonical_identity
 from tools.config import ConfigError, ResolvedValue, resolve_current_settings
 
 
@@ -37,19 +41,22 @@ def _required_value(settings: dict[str, ResolvedValue], name: str) -> str:
 def _debugger_serial(settings: dict[str, ResolvedValue]) -> int:
     value = _required_value(settings, "debugger_serial")
     try:
-        serial = int(value, 10)
-    except ValueError as error:
-        raise TargetResetProbeError("debugger_serial must be a decimal integer") from error
-    if serial <= 0:
-        raise TargetResetProbeError("debugger_serial must be a positive decimal integer")
-    return serial
+        return int(canonical_identity("jlink", value).split(":", 1)[1])
+    except (ResourceLeaseError, ValueError) as error:
+        raise TargetResetProbeError("debugger_serial must be a positive decimal integer") from error
+
+
+def _failure_detail(error: Exception) -> str:
+    # DeviceLease groups the primary error with any failures during release.
+    if isinstance(error, ExceptionGroup):
+        return "; ".join(_failure_detail(cause) for cause in error.exceptions)
+    return f"{type(error).__name__}: {error}"
 
 
 def _write_report(
     reports_root: Path,
     *,
     started_at: str,
-    outcome: str,
     detail: str | None,
     before: SerialIdentity,
     result: TargetResetResult | None,
@@ -61,7 +68,7 @@ def _write_report(
         "schema_version": 1,
         "started_at_utc": started_at,
         "finished_at_utc": finished_at.isoformat(),
-        "outcome": outcome,
+        "outcome": "target-reset-reenumeration-pass" if result is not None else "reset-failure",
         "detail": detail,
         "method": "external SEGGER J-Link over SWD",
         "wire_protocol_changed": False,
@@ -88,6 +95,8 @@ def _write_report(
             "J-Link reset-and-halt forced the target MCU through reset; the native PCA10059 USB "
             "application identity disappeared while halted and reappeared with the same hardware "
             "serial after CPU release. BTP capability and Profile recovery are separate gates."
+            if result is not None
+            else "Target reset and USB re-enumeration are unproven. Target state is unknown."
         ),
     }
     return write_json_report(reports_root, "target-reset", document, now=finished_at)
@@ -107,10 +116,9 @@ def run_probe(
             port_name=selected_port,
             serial_number=configured_serial,
         )
-    except AutoPtsAdapterError as error:
+        application_serial = pca10059_serial(before)
+    except (SerialPortError, TargetResetError, OSError) as error:
         raise TargetResetProbeError(str(error)) from error
-    if before.serial_number is None:
-        raise TargetResetProbeError("selected application device has no stable hardware serial")
 
     jlink_library = Path(_required_value(settings, "jlink_library"))
     debugger_serial = _debugger_serial(settings)
@@ -122,32 +130,41 @@ def run_probe(
     print(f"Selected J-Link native library: {jlink_library}")
     print("Reset method: external J-Link/SWD; no BTP reset opcode or USB power-cycle")
 
-    result: TargetResetResult | None = None
     try:
-        driver = PyLinkTargetResetDriver(jlink_library, debugger_serial)
-        result = reset_target_and_rediscover(
-            driver,
-            before,
-            disappearance_timeout_seconds=disappearance_timeout_seconds,
-            reappearance_timeout_seconds=reappearance_timeout_seconds,
-        )
-    except TargetResetError as error:
+        with reset_transports(application_serial, debugger_serial) as require_current:
+            require_reset_identity(before, application_serial)
+            require_current()
+            driver = PyLinkTargetResetDriver(jlink_library, debugger_serial)
+            result = reset_target_and_rediscover(
+                driver,
+                before,
+                require_current=require_current,
+                disappearance_timeout_seconds=disappearance_timeout_seconds,
+                reappearance_timeout_seconds=reappearance_timeout_seconds,
+            )
+            require_reset_identity(result.after, application_serial)
+    except (
+        TargetResetError,
+        SerialPortError,
+        ResourceLeaseError,
+        OSError,
+        ExceptionGroup,
+    ) as error:
+        detail = _failure_detail(error)
         report = _write_report(
             reports_root,
             started_at=started_at,
-            outcome="reset-failure",
-            detail=str(error),
+            detail=detail,
             before=before,
             result=None,
             jlink_library=jlink_library,
             debugger_serial=debugger_serial,
         )
-        raise TargetResetProbeError(f"target reset failed; report: {report}") from error
+        raise TargetResetProbeError(f"target reset failed: {detail}; report: {report}") from error
 
     report = _write_report(
         reports_root,
         started_at=started_at,
-        outcome="target-reset-reenumeration-pass",
         detail=None,
         before=before,
         result=result,

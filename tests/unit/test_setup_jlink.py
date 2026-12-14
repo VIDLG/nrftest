@@ -29,7 +29,7 @@ class JLinkToolchainTests(unittest.TestCase):
 
             with (
                 patch.object(jlink.platform, "system", return_value="Darwin"),
-                patch.object(jlink, "INSTALL_DIR", directory),
+                patch.object(jlink, "SEGGER_ROOT", Path(temporary)),
                 patch.object(jlink, "_pkgutil", side_effect=pkgutil),
                 patch.object(jlink.shutil, "which", return_value=str(executable)),
             ):
@@ -52,6 +52,29 @@ class JLinkToolchainTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "not executable"):
                     jlink.verify()
 
+    def test_newer_official_pkg_version_resolves_dynamically(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "JLink_V986"
+            directory.mkdir()
+            executable = directory / "JLinkExe"
+            executable.write_bytes(b"test commander")
+            executable.chmod(0o755)
+            receipt = {"package-id": jlink.PACKAGE_ID, "version": "9.86."}
+            owner = {"pkgid": jlink.PACKAGE_ID, "pkg-version": "9.86."}
+
+            def pkgutil(*args: str) -> dict[str, str]:
+                if args == ("--pkg-info", jlink.PACKAGE_ID):
+                    return receipt
+                return owner
+
+            with (
+                patch.object(jlink.platform, "system", return_value="Darwin"),
+                patch.object(jlink, "SEGGER_ROOT", Path(temporary)),
+                patch.object(jlink, "_pkgutil", side_effect=pkgutil),
+                patch.object(jlink.shutil, "which", return_value=str(executable)),
+            ):
+                self.assertEqual(jlink.verify(), executable)
+
     def test_unrelated_path_binary_is_not_accepted_even_with_vendor_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "JLink_V980"
@@ -62,7 +85,7 @@ class JLinkToolchainTests(unittest.TestCase):
             unrelated.touch(mode=0o755)
             with (
                 patch.object(jlink.platform, "system", return_value="Darwin"),
-                patch.object(jlink, "INSTALL_DIR", directory),
+                patch.object(jlink, "SEGGER_ROOT", Path(temporary)),
                 patch.object(
                     jlink,
                     "_pkgutil",

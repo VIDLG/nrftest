@@ -1,14 +1,23 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from serial.tools import list_ports
 
-from host.nrftest.autopts_adapter import SerialIdentity, SerialPort, select_application_port
+from host.nrftest.serial_port import (
+    APPLICATION_USB_PID,
+    APPLICATION_USB_VID,
+    SerialIdentity,
+    SerialPort,
+    SerialPortError,
+    select_application_port,
+)
+from host.nrftest_fixture.resource_lease import owned_lease
 
 JLINK_TARGET_DEVICE = "NRF52840_XXAA"
 UICR_APPROTECT_ADDRESS = 0x10001208
@@ -243,6 +252,46 @@ class PyLinkFirmwareProgrammer(PyLinkTargetResetDriver):
             ) from error
 
 
+def pca10059_serial(identity: SerialIdentity) -> str:
+    if (identity.vid, identity.pid) != (APPLICATION_USB_VID, APPLICATION_USB_PID):
+        raise TargetResetError(
+            "external J-Link reset requires the native PCA10059 application USB identity "
+            f"{APPLICATION_USB_VID:04X}:{APPLICATION_USB_PID:04X}"
+        )
+    if not identity.serial_number:
+        raise TargetResetError("target reset requires a stable application hardware serial")
+    return identity.serial_number
+
+
+def require_reset_identity(
+    expected: SerialIdentity, serial: str, *, ports: Iterable[SerialPort] | None = None
+) -> None:
+    # A unique serial must still resolve to the observed port and USB identity.
+    if (
+        pca10059_serial(expected) != serial
+        or select_application_port(serial_number=serial, ports=ports) != expected
+    ):
+        raise TargetResetError("PCA10059 application USB identity changed")
+
+
+@contextmanager
+def reset_transports(application_serial: str, debugger_serial: int) -> Iterator[Callable[[], None]]:
+    """Reserve both resources even while the native USB endpoint is absent."""
+    with (
+        owned_lease("nrf-usb", application_serial, purpose="target reset") as application,
+        owned_lease("jlink", str(debugger_serial), purpose="target reset") as debugger,
+        application.transport() as require_application,
+        debugger.transport() as require_debugger,
+    ):
+
+        def require_current() -> None:
+            require_application()
+            require_debugger()
+
+        yield require_current
+        require_current()
+
+
 def _matching_application_ports(
     expected: SerialIdentity,
     ports: Iterable[SerialPort],
@@ -316,31 +365,39 @@ def reset_target_and_rediscover(
     driver: TargetResetDriver,
     before: SerialIdentity,
     *,
+    require_current: Callable[[], None],
     disappearance_timeout_seconds: float = 10.0,
     reappearance_timeout_seconds: float = 30.0,
     poll_interval_seconds: float = 0.05,
-    ports: Callable[[], Iterable[SerialPort]] = list_ports.comports,
+    ports: Callable[[], Iterable[SerialPort]] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> TargetResetResult:
-    if before.serial_number is None:
-        raise TargetResetError("target reset requires a stable application hardware serial")
+    application_serial = pca10059_serial(before)
+    enumerate_ports = list_ports.comports if ports is None else ports
     if disappearance_timeout_seconds <= 0 or reappearance_timeout_seconds <= 0:
         raise TargetResetError("target reset timeouts must be positive")
     if poll_interval_seconds <= 0:
         raise TargetResetError("target reset poll interval must be positive")
 
+    def current_ports() -> Iterable[SerialPort]:
+        require_current()
+        return enumerate_ports()
+
     main_error: Exception | None = None
     cleanup_errors: list[str] = []
     halted = False
     disappearance_seconds = 0.0
+    require_current()
     try:
         driver.open()
+        require_reset_identity(before, application_serial, ports=current_ports())
+        require_current()
         driver.reset_and_halt()
         halted = True
         disappearance_seconds = _wait_for_disappearance(
             before,
-            ports=ports,
+            ports=current_ports,
             timeout_seconds=disappearance_timeout_seconds,
             poll_interval_seconds=poll_interval_seconds,
             monotonic=monotonic,
@@ -366,14 +423,20 @@ def reset_target_and_rediscover(
         details.extend(cleanup_errors)
         raise TargetResetError("; ".join(details)) from main_error
 
-    after, reappearance_seconds = _wait_for_reappearance(
-        before,
-        ports=ports,
-        timeout_seconds=reappearance_timeout_seconds,
-        poll_interval_seconds=poll_interval_seconds,
-        monotonic=monotonic,
-        sleep=sleep,
-    )
+    try:
+        after, reappearance_seconds = _wait_for_reappearance(
+            before,
+            ports=current_ports,
+            timeout_seconds=reappearance_timeout_seconds,
+            poll_interval_seconds=poll_interval_seconds,
+            monotonic=monotonic,
+            sleep=sleep,
+        )
+    except (OSError, SerialPortError) as error:
+        raise TargetResetError(
+            f"USB re-enumeration failed: {type(error).__name__}: {error}"
+        ) from error
+    require_current()
     return TargetResetResult(
         before=before,
         after=after,

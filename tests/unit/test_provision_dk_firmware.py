@@ -5,12 +5,18 @@ from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-from host.nrftest import resource_lease
-from host.nrftest.resource_lease import DeviceLease, ResourceLeaseError
+from host.nrftest import cli
+from host.nrftest.serial_port import SerialIdentity
+from host.nrftest_fixture import resource_lease
+from host.nrftest_fixture.btp_protocol import BtpFrame
+from host.nrftest_fixture.fixture_attestation import parse_attestation
+from host.nrftest_fixture.fixture_attestation_wire import encode_attestation
+from host.nrftest_fixture.resource_lease import DeviceLease, ResourceLeaseError
+from tests.unit.test_dk_firmware_snapshot import attested_hex, fail_cleanup
 from tests.unit.test_firmware_image import (
     json_object,
     load_json_object,
@@ -22,22 +28,24 @@ from tests.unit.test_firmware_image import (
 from tools import build_firmware as firmware
 from tools import flash_dk_firmware as flash_module
 from tools import provision_dk_firmware as provision
-from tools.blehub_fixture_policy import MULTIFUNCTION_CAPABILITIES
+from tools import setup_upstream
 from tools.build_firmware import NRF52840DK_TARGET
-from tools.config import ResolvedValue
+from tools.config import PROJECT_ROOT, ResolvedValue
 from tools.firmware_image import NOTIFICATION_OBSERVATION_CAPABILITY
 from tools.flash_dk_firmware import DkFirmwareSnapshot
+from tools.multifunction_fixture_policy import MULTIFUNCTION_CAPABILITIES
 from tools.provision_dk_firmware import ProvisionError, assert_attestation_matches_contract
 from tools.setup_upstream import load_upstream_pins
 
+HEX_BYTES, NORMALIZED_DIGEST = attested_hex("nrf-multifunction-rf-v2-a")
 IDENTITY = {
     "image_id": "nrf-multifunction-rf-v2-a",
     "image_version": "2",
-    "image_sha256": "ab" * 32,
+    "image_sha256": NORMALIZED_DIGEST,
     "board": "nrf52840dk/nrf52840",
-    "profile_id": "blehub-nrf52840-multifunction-v2-a",
+    "profile_id": "nrf52840-multifunction-v2-a",
     "service_uuid": "fd600000-0000-4000-8000-000000000000",
-    "local_name": "BleHubMultiRfV2DKA",
+    "local_name": "RF-Test-A",
 }
 
 
@@ -74,20 +82,74 @@ def test_installed_attestation_matches_contract(tmp_path: Path) -> None:
     assert_attestation_matches_contract(contract, attestation)
 
 
-@pytest.mark.parametrize("expected_observer", [False, True])
-@pytest.mark.parametrize("installed_observer", [False, True])
-def test_reviewed_capability_variants_must_match_exactly(
-    tmp_path: Path, expected_observer: bool, installed_observer: bool
+@pytest.mark.parametrize("slot", ["a", "b"])
+def test_installed_v2_contract_remains_read_only_evidence(tmp_path: Path, slot: str) -> None:
+    contracts = PROJECT_ROOT / "host/nrftest_fixture/firmware/contracts"
+    contract = contracts / f"multifunction-rf-v2-{slot}.json"
+    identity = load_json_object(contract)
+    assert identity.pop("fixture_role") == "multifunction-rf"
+    assert identity["profile_id"] == f"nrf52840-multifunction-v2-{slot}"
+    assert identity["local_name"] == f"RF-Test-{slot.upper()}"
+    attestation = tmp_path / "synthetic-readback.json"
+    attestation.write_text(json.dumps(identity), encoding="utf-8")
+    assert_attestation_matches_contract(contract, attestation)
+
+
+def test_matching_contract_and_attestation_cannot_reassign_a_reviewed_digest(
+    tmp_path: Path,
 ) -> None:
     contract, attestation = _write_documents(tmp_path)
-    for path, observed in ((contract, expected_observer), (attestation, installed_observer)):
-        document = json.loads(path.read_text(encoding="utf-8"))
-        if observed:
-            document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
-        path.write_text(json.dumps(document), encoding="utf-8")
-    if expected_observer == installed_observer:
+    reviewed = PROJECT_ROOT / "host/nrftest_fixture/firmware/contracts/multifunction-rf-v2-a.json"
+    identity = load_json_object(reviewed)
+    identity["local_name"] = "Different"
+    contract.write_text(json.dumps(identity), encoding="utf-8")
+    identity.pop("fixture_role")
+    attestation.write_text(json.dumps(identity), encoding="utf-8")
+    with pytest.raises(ProvisionError, match="local_name"):
         assert_attestation_matches_contract(contract, attestation)
-    else:
+
+
+def test_custom_name_must_match_attestation_and_legacy_profile_is_rejected(
+    tmp_path: Path,
+) -> None:
+    contract, attestation = _write_documents(tmp_path)
+    identity = {**load_json_object(attestation), "local_name": "Lab node 07"}
+    expected = {**identity, "fixture_role": "multifunction-rf"}
+    contract.write_text(json.dumps(expected), encoding="utf-8")
+    with pytest.raises(ProvisionError, match="local_name"):
+        assert_attestation_matches_contract(contract, attestation)
+    attestation.write_text(json.dumps(identity), encoding="utf-8")
+    assert_attestation_matches_contract(contract, attestation)
+
+    for path, document in ((attestation, identity), (contract, expected)):
+        document["profile_id"] = "blehub-nrf52840-multifunction-v2-a"
+        path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ProvisionError, match="profile_id"):
+        assert_attestation_matches_contract(contract, attestation)
+
+
+def test_missing_observation_capability_is_rejected_for_contract_and_attestation(
+    tmp_path: Path,
+) -> None:
+    for target in ("contract", "attestation", "both"):
+        sub = tmp_path / target
+        sub.mkdir()
+        contract, attestation = _write_documents(sub)
+        targets = (
+            (contract, attestation)
+            if target == "both"
+            else (contract,)
+            if target == "contract"
+            else (attestation,)
+        )
+        for path in targets:
+            document = json.loads(path.read_text(encoding="utf-8"))
+            document["capabilities"] = [
+                cap
+                for cap in document["capabilities"]
+                if cap != NOTIFICATION_OBSERVATION_CAPABILITY
+            ]
+            path.write_text(json.dumps(document), encoding="utf-8")
         with pytest.raises(ProvisionError, match="capabilities"):
             assert_attestation_matches_contract(contract, attestation)
 
@@ -162,7 +224,7 @@ def provision_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Provision
                 hwid="mock",
                 vid=0x1366,
                 pid=0x1061,
-                serial_number="0001050252028",
+                serial_number="0001000000101",
             )
         ],
     )
@@ -173,9 +235,8 @@ def provision_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Provision
     build_root = build_dir / NRF52840DK_TARGET.output_directory
     hex_path = build_root / "zephyr" / "zephyr.hex"
     hex_path.parent.mkdir(parents=True)
-    hex_bytes = b"mock firmware HEX; no programmer is invoked"
-    hex_path.write_bytes(hex_bytes)
-    confirmed_sha256 = hashlib.sha256(hex_bytes).hexdigest()
+    hex_path.write_bytes(HEX_BYTES)
+    confirmed_sha256 = hashlib.sha256(HEX_BYTES).hexdigest()
     source = tmp_path / "source"
     write_fault_source_tree(source)
     pins = load_upstream_pins()
@@ -210,7 +271,7 @@ def provision_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Provision
                     "installed_identity": installed,
                     "profile_path": "firmware/app/profile.conf",
                     "profile_sha256": "56" * 32,
-                    "generated_config_path": "blehub-attestation.conf",
+                    "generated_config_path": "fixture-attestation.conf",
                     "generated_config_sha256": "78" * 32,
                 },
             }
@@ -221,8 +282,8 @@ def provision_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Provision
         settings={
             "build_dir": ResolvedValue(str(build_dir), "test"),
             "reports_dir": ResolvedValue(str(tmp_path / "reports"), "test"),
-            "debugger_serial": ResolvedValue("1050252028", "test"),
-            "device_serial": ResolvedValue("001050252028", "test"),
+            "debugger_serial": ResolvedValue("1000000101", "test"),
+            "device_serial": ResolvedValue("001000000101", "test"),
         },
         confirmed_sha256=confirmed_sha256,
         contract=contract,
@@ -244,7 +305,7 @@ def provision_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Provision
             assert snapshot.original_manifest_path == manifest_path
             assert snapshot.original_hex_path == manifest_path.parent / "zephyr" / "zephyr.hex"
         assert confirmed_sha256 == case.confirmed_sha256
-        lease.require("jlink", "1050252028")
+        lease.require("jlink", "1000000101")
         snapshot.verify(confirmed_sha256)
         case.leases.append(lease)
         case.snapshots.append(snapshot)
@@ -256,16 +317,21 @@ def provision_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Provision
         output_path: Path,
         port_name: str,
         lease: DeviceLease,
-    ) -> Path:
-        assert settings["debugger_serial"] == case.settings["debugger_serial"]
-        assert settings["device_serial"].value == "0001050252028"
+        expected_port: SerialIdentity,
+    ) -> cli.AttestationResult:
+        assert settings is case.settings
+        assert expected_port.serial_number == "0001000000101"
         assert port_name == "/mock/dk"
         assert output_path == case.attestation
-        lease.require("jlink", "1050252028")
+        with lease.transport() as require:
+            lease.require("jlink", "1000000101")
+            require()
         case.leases.append(lease)
         case.calls.append("attest")
         output_path.write_text(json.dumps(case.installed), encoding="utf-8")
-        return tmp_path / "mock-attestation-report.json"
+        return cli.AttestationResult(
+            tmp_path / "mock-attestation-report.json", parse_attestation(case.installed)
+        )
 
     monkeypatch.setattr(provision, "flash_dk_firmware", flash)
     monkeypatch.setattr(provision, "run_attestation", capture)
@@ -277,15 +343,15 @@ def test_variant_mismatch_rejects_before_flash_or_after_attestation(
     provision_case: ProvisionCase, mismatch: str
 ) -> None:
     case = provision_case
+    reduced = [
+        cap for cap in MULTIFUNCTION_CAPABILITIES if cap != NOTIFICATION_OBSERVATION_CAPABILITY
+    ]
     if mismatch == "contract":
         document = json.loads(case.contract.read_text(encoding="utf-8"))
-        document["capabilities"].append(NOTIFICATION_OBSERVATION_CAPABILITY)
+        document["capabilities"] = reduced
         case.contract.write_text(json.dumps(document), encoding="utf-8")
     else:
-        case.installed["capabilities"] = [
-            *MULTIFUNCTION_CAPABILITIES,
-            NOTIFICATION_OBSERVATION_CAPABILITY,
-        ]
+        case.installed["capabilities"] = reduced
     with pytest.raises(ProvisionError, match="capabilities"):
         case.run()
     assert case.calls == ([] if mismatch == "contract" else ["flash", "attest"])
@@ -312,7 +378,7 @@ def test_contract_and_attestation_b_cannot_authorize_manifest_a(
     assert case.report()["outcome"] == "failure"
 
 
-@pytest.mark.parametrize("attestation", [None, {"normalized_image_sha256": "ab" * 32}])
+@pytest.mark.parametrize("attestation", [None, {"normalized_image_sha256": NORMALIZED_DIGEST}])
 def test_normal_and_old_manifests_reject_before_flash(
     provision_case: ProvisionCase, attestation: object
 ) -> None:
@@ -397,6 +463,69 @@ def test_manifest_change_during_hex_snapshot_keeps_original_identity(
     assert (
         json_object(case.report()["expected_identity"])["image_sha256"] == IDENTITY["image_sha256"]
     )
+
+
+def test_different_valid_hex_cannot_borrow_the_expected_digest(
+    provision_case: ProvisionCase,
+) -> None:
+    case = provision_case
+    other_hex, _ = attested_hex("other image")
+    (case.manifest.parent / "zephyr/zephyr.hex").write_bytes(other_hex)
+    digest = hashlib.sha256(other_hex).hexdigest()
+    manifest = json.loads(case.manifest.read_bytes())
+    manifest["artifacts"][0]["sha256"] = digest
+    case.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ProvisionError, match="attested DK HEX"):
+        case.run(confirmed_sha256=digest)
+    assert case.calls == []
+    assert case.report()["phase"] == "snapshot"
+
+
+@pytest.mark.parametrize("document", ["contract", "attestation"])
+def test_duplicate_json_identity_is_rejected_even_when_last_value_matches(
+    provision_case: ProvisionCase, document: str
+) -> None:
+    case = provision_case
+    if document == "contract":
+        case.contract.write_bytes(b'{"image_id":"wrong",' + case.contract.read_bytes()[1:])
+        with pytest.raises(ProvisionError, match="duplicate JSON field: image_id"):
+            case.run()
+    else:
+        case.attestation.write_text(
+            '{"image_id":"wrong",' + json.dumps(case.installed)[1:], encoding="utf-8"
+        )
+        with pytest.raises(ProvisionError, match="duplicate JSON field: image_id"):
+            assert_attestation_matches_contract(case.contract, case.attestation)
+    assert case.calls == []
+
+
+@pytest.mark.parametrize("wrong_reply", [True, False])
+def test_public_path_replacement_cannot_change_the_btp_proof(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch, wrong_reply: bool
+) -> None:
+    case = provision_case
+    other = dict(case.installed)
+    if wrong_reply:
+        case.installed["image_sha256"] = "cd" * 32
+    else:
+        other["image_sha256"] = "cd" * 32
+    capture = provision.run_attestation
+
+    def replace_output(*args, **kwargs):
+        result = capture(*args, **kwargs)
+        case.attestation.unlink()
+        case.attestation.write_text(json.dumps(other), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(provision, "run_attestation", replace_output)
+    if wrong_reply:
+        with pytest.raises(ProvisionError, match="image_sha256"):
+            case.run()
+    else:
+        case.run()
+    assert case.calls == ["flash", "attest"]
+    assert case.report()["installed_identity"] == case.installed
+    assert case.report()["outcome"] == ("failure" if wrong_reply else "passed")
 
 
 def test_changed_hex_is_rejected_before_flash(provision_case: ProvisionCase) -> None:
@@ -530,12 +659,12 @@ def test_happy_provision_reports_bound_identity_and_input_hashes(
     assert json_object(manifest_inputs["overlay"])["sha256"] == "34" * 32
     assert attestation_inputs["profile_sha256"] == "56" * 32
     assert attestation_inputs["generated_config_sha256"] == "78" * 32
-    assert report["device_identity"] == "jlink:1050252028"
+    assert report["device_identity"] == "jlink:1000000101"
     assert len(case.leases) == 2
     assert case.leases[0] is case.leases[1]
     assert not case.leases[0].active
     assert not case.snapshots[0].hex_path.exists()
-    with DeviceLease("jlink", "001050252028", purpose="after-provision"):
+    with DeviceLease("jlink", "001000000101", purpose="after-provision"):
         pass
 
 
@@ -557,7 +686,7 @@ def test_contract_changes_after_preflight_do_not_change_expected_identity(
         snapshot: DkFirmwareSnapshot,
         manifest_path: Path | None = None,
     ) -> None:
-        lease.require("jlink", "1050252028")
+        lease.require("jlink", "1000000101")
         snapshot.verify(confirmed_sha256)
         case.calls.append("flash")
         replacement = {**original_contract, "image_sha256": "cd" * 32}
@@ -594,7 +723,7 @@ def test_manifest_changes_after_preflight_do_not_change_expected_identity(
         snapshot: DkFirmwareSnapshot,
         manifest_path: Path | None = None,
     ) -> None:
-        lease.require("jlink", "1050252028")
+        lease.require("jlink", "1000000101")
         snapshot.verify(confirmed_sha256)
         case.calls.append("flash")
         replacement = json.loads(case.manifest.read_text(encoding="utf-8"))
@@ -635,10 +764,10 @@ def test_one_lease_covers_every_stage_and_releases_on_failure(
 
     def check(stage: str) -> None:
         assert len(held) == 1
-        held[0].require("jlink", "0001050252028")
+        held[0].require("jlink", "0001000000101")
         with (
             pytest.raises(ResourceLeaseError, match="busy"),
-            DeviceLease("jlink", "001050252028", purpose=f"competing-{stage}"),
+            DeviceLease("jlink", "001000000101", purpose=f"competing-{stage}"),
         ):
             pytest.fail("competing lease acquired")
         stages.append(stage)
@@ -658,7 +787,7 @@ def test_one_lease_covers_every_stage_and_releases_on_failure(
             try:
                 yield value
             finally:
-                held[0].require("jlink", "1050252028")
+                held[0].require("jlink", "1000000101")
 
     def checked_preflight(*args, **kwargs):
         check("preflight")
@@ -691,9 +820,109 @@ def test_one_lease_covers_every_stage_and_releases_on_failure(
         expected_stages = expected_stages[: expected_stages.index(failure_stage) + 1]
     assert stages == expected_stages
     assert not held[0].active
-    with DeviceLease("jlink", "1050252028", purpose="after-attempt"):
+    with DeviceLease("jlink", "1000000101", purpose="after-attempt"):
         pass
     assert all(not snapshot.hex_path.exists() for snapshot in case.snapshots)
+
+
+@pytest.mark.parametrize("phase", ["snapshot_cleanup", "lease_release"])
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_provision_waits_for_all_cleanup_and_preserves_primary_failure(
+    provision_case: ProvisionCase,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    phase: str,
+    mismatch: bool,
+) -> None:
+    case = provision_case
+    if mismatch:
+        case.installed["image_sha256"] = "cd" * 32
+    with monkeypatch.context() as faults:
+        fail_cleanup(faults, phase)
+        with pytest.raises(ProvisionError, match="failed closed"):
+            case.run()
+    report = case.report()
+    assert report["outcome"] == "failure"
+    assert report["phase"] == ("contract_verify" if mismatch else phase)
+    if mismatch:
+        assert "image_sha256" in str(report["primary_detail"])
+    else:
+        assert report["primary_detail"] is None
+    assert "injected" in str(report["cleanup_detail"])
+    assert "provisioning passed" not in capsys.readouterr().out
+    assert not case.leases[0].active
+    with DeviceLease("jlink", "1000000101", purpose="after cleanup failure"):
+        pass
+
+
+@pytest.mark.parametrize("primary", [KeyboardInterrupt("stop"), OSError("preflight failed")])
+def test_provision_report_failure_keeps_primary_and_lease_cleanup(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch, primary: BaseException
+) -> None:
+    case = provision_case
+    reporting = provision.TelemetryError("provision report failed")
+    monkeypatch.setattr(provision, "_preflight", Mock(side_effect=primary))
+    monkeypatch.setattr(provision, "write_json_report", Mock(side_effect=reporting))
+    fail_cleanup(monkeypatch, "lease_release")
+    with pytest.raises(BaseExceptionGroup) as caught:
+        case.run()
+    original, cleanup, report = caught.value.exceptions
+    assert original is primary and report is reporting
+    assert isinstance(cleanup, OSError) and "injected unlock failure" in str(cleanup)
+    assert not case.calls
+
+
+def test_provision_preserves_report_failure_after_success(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reporting = provision.TelemetryError("no space")
+    monkeypatch.setattr(provision, "write_json_report", Mock(side_effect=reporting))
+    with pytest.raises(provision.TelemetryError) as caught:
+        provision_case.run()
+    assert caught.value is reporting
+    assert not provision_case.leases[0].active
+
+
+def test_provision_separates_attestation_close_failure_from_the_primary(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = provision_case
+    raw = Mock()
+    installed = encode_attestation(parse_attestation(case.installed))
+    raw.read.return_value = BtpFrame(0xFF, 1, 0xFF, installed).encode()
+    raw.close.side_effect = OSError("serial close failed")
+    monkeypatch.setattr(provision, "run_attestation", cli.run_attestation)
+    monkeypatch.setattr(cli, "open_serial", Mock(return_value=raw))
+    with pytest.raises(ProvisionError, match="serial close failed"):
+        case.run()
+    report = case.report()
+    assert report["proof"] is None and report["primary_detail"] is None
+    assert "serial close failed" in str(report["cleanup_detail"])
+    assert not case.attestation.exists()
+
+
+def test_provision_records_nested_attestation_and_reporting_errors(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = provision_case
+    raw = Mock()
+    raw.read.return_value = BtpFrame(0xFF, 0, 0xFF, b"\x02").encode()
+    raw.close.side_effect = OSError("serial close failed")
+    monkeypatch.setattr(provision, "run_attestation", cli.run_attestation)
+    monkeypatch.setattr(cli, "open_serial", Mock(return_value=raw))
+    monkeypatch.setattr(
+        cli, "write_json_report", Mock(side_effect=cli.TelemetryError("host report failed"))
+    )
+    with pytest.raises(ProvisionError) as caught:
+        case.run()
+    assert isinstance(caught.value.__cause__, ExceptionGroup)
+    report = case.report()
+    assert report["proof"] is None and report["phase"] == "attestation"
+    assert "BtpCommandError" in str(report["primary_detail"])
+    assert "host report failed" in str(report["primary_detail"])
+    assert "serial close failed" in str(report["cleanup_detail"])
+    assert "serial close failed" in str(report["detail"])
+    assert not case.attestation.exists()
 
 
 @pytest.mark.parametrize("device_serial", [None, "invalid", "1050252029"])
@@ -720,7 +949,7 @@ def test_busy_dk_rejects_before_snapshot(
 
     monkeypatch.setattr(provision, "snapshot_dk_firmware", forbidden_snapshot)
     with (
-        DeviceLease("jlink", "0001050252028", purpose="other-consumer"),
+        DeviceLease("jlink", "0001000000101", purpose="other-consumer"),
         pytest.raises(ProvisionError, match="busy"),
     ):
         provision_case.run()
@@ -741,12 +970,73 @@ def test_existing_attestation_rejects_before_flash(
     assert case.calls == []
 
 
-@pytest.mark.parametrize("port_case", ["wrong-device", "dongle", "ambiguous", "wrong-port"])
-def test_attestation_cannot_select_another_device(
-    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch, port_case: str
+@pytest.mark.parametrize("linked", [False, True])
+def test_output_parent_must_be_usable_before_flash(
+    provision_case: ProvisionCase, linked: bool
 ) -> None:
     case = provision_case
-    ports = provision.list_ports.comports()
+    parent = case.attestation.parent / "invalid-output"
+    if linked:
+        parent.symlink_to(case.attestation.parent, target_is_directory=True)
+    else:
+        parent.write_bytes(b"regular file")
+    case.attestation = parent / "proof.json"
+    with pytest.raises(ProvisionError, match="attestation output"):
+        case.run()
+    assert case.calls == []
+    assert case.report()["phase"] == "preflight"
+
+
+def test_preflight_creates_missing_output_parent_without_publishing_proof(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = provision_case
+    case.attestation = case.attestation.parent / "new" / "subdir" / "proof.json"
+    flash = provision.flash_dk_firmware
+
+    def check_output(*args, **kwargs):
+        assert list(case.attestation.parent.iterdir()) == []
+        flash(*args, **kwargs)
+
+    monkeypatch.setattr(provision, "flash_dk_firmware", check_output)
+    case.run()
+    assert case.attestation.is_file()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_multi_dk_selection_uses_canonical_serial_and_explicit_vcom(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    case = provision_case
+    (target,) = provision.list_ports.comports()
+    other = copy(target)
+    other.serial_number = "0001050252029"
+    other.device = "/mock/other"
+    ports = [other, target]
+    if explicit:
+        extra = copy(target)
+        extra.device = "/mock/second-vcom"
+        ports.insert(0, extra)
+        case.settings["device_port"] = ResolvedValue(target.device, "test")
+    monkeypatch.setattr(provision.list_ports, "comports", lambda: ports)
+    with DeviceLease("jlink", "1050252029", purpose="second DK"):
+        case.run()
+    assert case.calls == ["flash", "attest"]
+
+
+@pytest.mark.parametrize("after_flash", [False, True])
+@pytest.mark.parametrize(
+    "port_case", ["wrong-device", "dongle", "ambiguous", "wrong-port", "other-dk"]
+)
+def test_attestation_cannot_select_another_device(
+    provision_case: ProvisionCase,
+    monkeypatch: pytest.MonkeyPatch,
+    port_case: str,
+    after_flash: bool,
+) -> None:
+    case = provision_case
+    original = provision.list_ports.comports()
+    ports = [copy(original[0])]
     if port_case == "wrong-device":
         ports[0].serial_number = "1050252029"
     elif port_case == "dongle":
@@ -756,67 +1046,123 @@ def test_attestation_cannot_select_another_device(
         other_port.device = "/mock/other"
         ports.append(other_port)
     else:
-        case.settings["device_port"] = ResolvedValue("/mock/other", "test")
-    monkeypatch.setattr(provision.list_ports, "comports", lambda: ports)
+        case.settings["device_port"] = ResolvedValue(original[0].device, "test")
+        ports[0].device = "/mock/other"
+        if port_case == "other-dk":
+            other = copy(original[0])
+            other.serial_number = "1050252029"
+            ports.append(other)
+    monkeypatch.setattr(
+        provision.list_ports,
+        "comports",
+        lambda: original if after_flash and not case.calls else ports,
+    )
     with pytest.raises(
-        ProvisionError, match="selection is ambiguous or empty|not uniquely present"
+        ProvisionError, match="selection is ambiguous or empty|not uniquely present|not bound"
     ):
         case.run()
-    assert case.calls == ["flash"]
+    assert case.calls == (["flash"] if after_flash else [])
+    assert case.report()["phase"] == ("attestation" if after_flash else "preflight")
+    with DeviceLease("jlink", "1000000101", purpose="after port failure"):
+        pass
+
+
+@pytest.mark.parametrize("stage", ["flash", "attest"])
+def test_provision_rejects_usb_location_drift_from_preflight_through_verification(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    case = provision_case
+    (port,) = provision.list_ports.comports()
+
+    def enumerate_ports():
+        port.location = "1-2" if stage in case.calls else "1-1"
+        return [port]
+
+    monkeypatch.setattr(provision.list_ports, "comports", enumerate_ports)
+    with pytest.raises(ProvisionError, match="USB identity changed"):
+        case.run()
+    assert case.calls == (["flash"] if stage == "flash" else ["flash", "attest"])
+    assert case.report()["proof"] is None
+    assert not case.leases[0].active
+
+
+@pytest.mark.parametrize("first", ["wrong-image", "rejected", "cold"])
+def test_provision_only_retries_before_an_attestation_response(
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    case = provision_case
+    actual = parse_attestation(case.installed)
+    initial, ready = Mock(), Mock()
+    ready.read.return_value = BtpFrame(0xFF, 1, 0xFF, encode_attestation(actual)).encode()
+    if first == "cold":
+        initial.read.return_value = b""
+    else:
+        wrong = parse_attestation({**case.installed, "local_name": "different"})
+        frame = (
+            BtpFrame(0xFF, 1, 0xFF, encode_attestation(wrong))
+            if first == "wrong-image"
+            else BtpFrame(0xFF, 0, 0xFF, b"\x02")
+        )
+        initial.read.side_effect = [frame.encode() + b"\xff", b""]
+    monkeypatch.setattr(provision, "run_attestation", cli.run_attestation)
+    monkeypatch.setattr(cli, "open_serial", Mock(side_effect=[initial, ready]))
+    monkeypatch.setattr(cli.time, "sleep", Mock())
+    if first == "cold":
+        case.run()
+        assert cli.open_serial.call_count == 2
+        cli.time.sleep.assert_called_once_with(0.5)
+        assert case.report()["outcome"] == "passed"
+        assert json.loads(case.attestation.read_bytes()) == actual.as_document()
+    else:
+        with pytest.raises(ProvisionError, match="EOF"):
+            case.run()
+        cli.open_serial.assert_called_once()
+        cli.time.sleep.assert_not_called()
+        assert case.report()["outcome"] == "failure" and case.report()["proof"] is None
+        assert not case.attestation.exists()
+    initial.close.assert_called_once()
     assert not case.leases[0].active
 
 
 def test_physical_run_attestation_borrows_provision_lease(
-    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    provision_case: ProvisionCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from host.nrftest import cli
-
     case = provision_case
-    case.settings["autopts_root"] = ResolvedValue(str(tmp_path / "autopts"), "test")
-    pin = SimpleNamespace(repository="mock", commit="mock")
-    monkeypatch.setattr(cli, "load_upstream_pins", lambda: SimpleNamespace(zephyr=pin, autopts=pin))
 
     def reject_build_verification(*_args: object) -> None:
         pytest.fail("post-flash attestation must not verify dirty Zephyr/build toolchains")
 
-    source_checks: list[Path] = []
+    monkeypatch.setattr(setup_upstream, "verify_firmware_sources", reject_build_verification)
 
-    def verify_protocol_source(actual_pin: object, root: Path) -> None:
-        assert actual_pin is pin
-        source_checks.append(root)
+    def open_port(port):
+        assert port == "/mock/dk"
+        lease = case.leases[0]
+        lease.require("jlink", "1000000101")
+        with pytest.raises(ResourceLeaseError, match="active transport"), lease.transport():
+            pytest.fail("attestation must hold the provision lease's transport")
+        case.calls.append("physical-open")
 
-    monkeypatch.setattr(cli, "verify_upstream", reject_build_verification)
-    monkeypatch.setattr(cli, "_validate_autopts_repository", verify_protocol_source)
-    monkeypatch.setattr(cli, "load_socat_pin", lambda: None)
-    monkeypatch.setattr(cli, "verify_socat", lambda *args: None)
-    monkeypatch.setattr(cli, "managed_socat_path", lambda *args: tmp_path / "mock-socat")
+        def close():
+            lease.require("jlink", "1000000101")
+            case.calls.append("physical-close")
 
-    def read_identity():
-        case.leases[0].require("jlink", "001050252028")
+        return Mock(close=close)
+
+    def read_identity(_session):
+        case.leases[0].require("jlink", "001000000101")
         case.calls.append("physical-attest")
-        return case.installed
+        return parse_attestation(case.installed)
 
-    def close():
-        case.leases[0].require("jlink", "1050252028")
-        case.calls.append("physical-close")
-
-    def open_fixture(environment):
-        assert environment.lease is case.leases[0]
-        environment.lease.require("jlink", "1050252028")
-        assert environment.port_name == "/mock/dk"
-        assert environment.device_serial == "0001050252028"
-        return SimpleNamespace(
-            read_blehub_attestation=read_identity,
-            close=close,
-            cleanup_errors=[],
-            cleanup_classification="expected",
-        )
-
-    monkeypatch.setattr(cli.PeripheralFixture, "open", open_fixture)
+    monkeypatch.setattr(cli, "open_serial", open_port)
+    monkeypatch.setattr(cli, "_read_attestation", read_identity)
     monkeypatch.setattr(provision, "run_attestation", cli.run_attestation)
     case.run()
-    assert case.calls == ["flash", "physical-attest", "physical-close"]
-    assert source_checks == [tmp_path / "autopts"]
+    assert case.calls == [
+        "flash",
+        "physical-open",
+        "physical-attest",
+        "physical-close",
+    ]
     assert not case.leases[0].active
     assert case.report()["outcome"] == "passed"
 
@@ -833,13 +1179,18 @@ def test_provision_explicit_image_uses_selected_build_not_legacy(
         root = build_dir / "images" / name
         hex_path = root / "zephyr" / "zephyr.hex"
         hex_path.parent.mkdir(parents=True)
-        hex_bytes = f"selected HEX for {name}".encode()
+        hex_bytes, normalized = attested_hex(f"selected HEX for {name}")
         hex_path.write_bytes(hex_bytes)
         manifest = json.loads(json.dumps(legacy_manifest))
         manifest["artifacts"][0]["sha256"] = hashlib.sha256(hex_bytes).hexdigest()
-        manifest["attestation"]["installed_identity"]["image_id"] = name
-        manifest["attestation"]["installed_identity"]["profile_id"] = (
-            f"blehub-nrf52840-multifunction-v2-{name[-1]}"
+        profile = multifunction_profile_document(name[-1])
+        manifest["attestation"]["normalized_image_sha256"] = normalized
+        manifest["attestation"]["installed_identity"].update(
+            image_id=name,
+            image_sha256=normalized,
+            profile_id=profile["profile_id"],
+            local_name=profile["advertising"]["local_name"],
+            service_uuid=profile["services"][0]["uuid"],
         )
         manifest_path = root / "nrftest-build-manifest.json"
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -848,9 +1199,7 @@ def test_provision_explicit_image_uses_selected_build_not_legacy(
     case.confirmed_sha256 = hashlib.sha256(selected_bytes).hexdigest()
     selected_attestation = json_object(selected_manifest["attestation"])
     case.installed = json_object(selected_attestation["installed_identity"])
-    contract = json.loads(case.contract.read_bytes())
-    contract["image_id"] = image_id
-    contract["profile_id"] = case.installed["profile_id"]
+    contract = {**case.installed, "fixture_role": "multifunction-rf"}
     case.contract.write_text(json.dumps(contract), encoding="utf-8")
     selected_manifest_hash = hashlib.sha256(selected_path.read_bytes()).hexdigest()
     case.settings["jlink_library"] = ResolvedValue(str(build_dir / "mock-library"), "test")
@@ -864,11 +1213,11 @@ def test_provision_explicit_image_uses_selected_build_not_legacy(
 
     class Programmer:
         def __init__(self, library_path: Path, debugger_serial: int) -> None:
-            assert debugger_serial == 1050252028
+            assert debugger_serial == 1000000101
 
         def open(self) -> None:
             assert len(held) == 1
-            held[0].require("jlink", "1050252028")
+            held[0].require("jlink", "1000000101")
             case.calls.append("open")
             # Neither a selected-image rebuild nor the default output can redirect the attempt.
             (selected_path.parent / "zephyr" / "zephyr.hex").write_bytes(b"rebuilt")
@@ -876,7 +1225,7 @@ def test_provision_explicit_image_uses_selected_build_not_legacy(
             case.manifest.write_text("{}", encoding="utf-8")
 
         def flash_hex(self, path: Path, address: int) -> int:
-            held[0].require("jlink", "1050252028")
+            held[0].require("jlink", "1000000101")
             assert path.read_bytes() == selected_bytes
             assert path != selected_path.parent / "zephyr" / "zephyr.hex"
             assert address == NRF52840DK_TARGET.application_start
@@ -885,7 +1234,7 @@ def test_provision_explicit_image_uses_selected_build_not_legacy(
             return len(selected_bytes)
 
         def close(self) -> None:
-            held[0].require("jlink", "1050252028")
+            held[0].require("jlink", "1000000101")
             case.calls.append("close")
 
     monkeypatch.setattr(DeviceLease, "acquire", record_acquire)
@@ -919,7 +1268,7 @@ def test_provision_missing_selected_manifest_never_falls_back(
         case.run(manifest_path=selected)
     assert case.calls == []
     assert case.report()["outcome"] == "failure"
-    with DeviceLease("jlink", "1050252028", purpose="after-missing-manifest"):
+    with DeviceLease("jlink", "1000000101", purpose="after-missing-manifest"):
         pass
 
 
@@ -1001,7 +1350,14 @@ def test_nonlocked_or_dirty_manifest_rejects_before_flash(
         ("image_id", "nrf-multifunction-rf-v1-a"),
         ("image_id", "nrf-multifunction-rf-v2-c"),
         ("image_version", "1"),
+        ("profile_id", "nrf52840-multifunction-v2-b"),
         ("profile_id", "blehub-nrf52840-multifunction-v2-b"),
+        ("profile_id", "blehub-nrf52840-multifunction-v2-a"),
+        ("profile_id", "custom-nrf52840-multifunction-v2-a"),
+        ("local_name", ""),
+        ("local_name", "   "),
+        ("local_name", "bad\nname"),
+        ("service_uuid", "fd700000-0000-4000-8000-000000000000"),
         ("capabilities", [*MULTIFUNCTION_CAPABILITIES, "att-read-hold"]),
         ("capabilities", list(reversed(MULTIFUNCTION_CAPABILITIES))),
         ("image_sha256", "0" * 64),
@@ -1017,6 +1373,23 @@ def test_matching_but_obsolete_or_invalid_identity_is_not_authority(
         path.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(ProvisionError):
         assert_attestation_matches_contract(contract, attestation)
+
+
+def test_original_v2_identity_does_not_authorize_new_provisioning(
+    provision_case: ProvisionCase,
+) -> None:
+    case = provision_case
+    manifest = json.loads(case.manifest.read_bytes())
+    identity = manifest["attestation"]["installed_identity"]
+    identity.update(
+        profile_id="blehub-nrf52840-multifunction-v2-a", local_name="BleHubMultiRfV2DKA"
+    )
+    case.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    contract = {**identity, "fixture_role": "multifunction-rf"}
+    case.contract.write_text(json.dumps(contract), encoding="utf-8")
+    with pytest.raises(ProvisionError, match="profile_id"):
+        case.run()
+    assert case.calls == []
 
 
 def test_matching_unknown_family_is_rejected_before_flash(provision_case: ProvisionCase) -> None:
